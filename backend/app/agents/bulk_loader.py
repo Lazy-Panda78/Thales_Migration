@@ -461,11 +461,11 @@ class BulkMigrationAgent:
                             )
                         )
                         if tp_row:
-                            tp_row.rows_copied = copied_now
+                            tp_row.rows_copied = max(tp_row.rows_copied, copied_now)
                             tp_row.bytes_copied += batch_bytes
                             tp_row.batches_committed += 1
-                            tp_row.retries = retries_now
-                            tp_row.rejected_rows = rejected_now
+                            tp_row.retries = max(tp_row.retries, retries_now)
+                            tp_row.rejected_rows = max(tp_row.rejected_rows, rejected_now)
                             tp_row.rows_per_sec = rps
                             tp_row.eta_seconds = eta
 
@@ -508,6 +508,9 @@ class BulkMigrationAgent:
                 )
             )
             if tp:
+                tp.rows_copied = prior_copied + stats["rows_copied"]
+                tp.retries = max(tp.retries, stats["retries"])
+                tp.rejected_rows = max(tp.rejected_rows, stats["rejected_rows"])
                 if error is not None:
                     tp.status = "failed"
                     tp.last_error = str(error)[:1000]

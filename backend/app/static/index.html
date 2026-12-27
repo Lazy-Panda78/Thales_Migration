@@ -68,7 +68,13 @@
     .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 20px; width: 460px; max-width: 94vw; }
     .field { margin-bottom: 12px; }
     .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-    .field input, .field textarea { width: 100%; }
+    .field input, .field textarea, .field select { width: 100%; }
+    .form-row { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; }
+    .form-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .conn-result { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #070b16; border: 1px solid var(--border); font-size: 12px; }
+    .conn-result.ok { border-color: rgba(16,185,129,.55); }
+    .conn-result.err { border-color: rgba(239,68,68,.55); }
+    .hint { font-size: 11px; color: var(--muted); margin-top: 4px; }
   </style>
 </head>
 <body>
@@ -120,19 +126,106 @@
   <!-- TAB: OVERVIEW -->
   <section id="tab-overview">
     <div class="grid-2">
+      <!-- Source: MySQL Workbench Card -->
       <div class="panel">
-        <h3>Connection Status <span class="row-actions"><button class="sec" onclick="testConn('source')">Test MySQL</button><button class="sec" onclick="testConn('target')">Test Spanner</button></span></h3>
-        <div id="conn-info" class="mono muted">Loading...</div>
-        <div id="conn-results" style="margin-top:10px"></div>
+        <h3>
+          Source: MySQL Workbench
+          <span id="src-origin-badge" class="badge b-muted">env</span>
+        </h3>
+        <div class="form-row">
+          <div class="field"><label>Hostname / IP</label><input id="src-host" placeholder="localhost or remote IP" /></div>
+          <div class="field"><label>Port</label><input id="src-port" type="number" value="3306" /></div>
+        </div>
+        <div class="form-row-2">
+          <div class="field"><label>Username</label><input id="src-user" placeholder="root" /></div>
+          <div class="field"><label>Password</label><input id="src-pass" type="password" placeholder="Enter MySQL password" /></div>
+        </div>
+        <div class="field">
+          <label>Database / Schema</label>
+          <div style="display:flex;gap:8px">
+            <input id="src-db" list="src-db-list" placeholder="e.g. my_source_db" style="flex:1" />
+            <datalist id="src-db-list"></datalist>
+            <button class="sec" type="button" onclick="loadSourceDatabases()">Load DBs</button>
+          </div>
+        </div>
+        <div class="form-row-2" style="align-items:center">
+          <div class="field" style="margin-bottom:6px">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input id="src-ssl" type="checkbox" style="width:auto" /> Enable SSL / TLS (for shared/cloud MySQL)
+            </label>
+          </div>
+          <div class="field" style="margin-bottom:6px"><input id="src-ssl-ca" placeholder="Optional SSL CA path" /></div>
+        </div>
+        <div class="hint" style="margin-bottom:12px">Tip: In MySQL Workbench, right-click your connection tile → <b>Edit Connection</b> to view Hostname, Port, Username &amp; SSL settings.</div>
+        <div class="row-actions">
+          <button class="sec" type="button" onclick="testConn('source')">Test MySQL Connection</button>
+          <button type="button" onclick="saveSourceConn()">Save Source</button>
+        </div>
+        <div id="src-test-result" class="conn-result hidden"></div>
       </div>
+
+      <!-- Target: Google Cloud Spanner Card -->
+      <div class="panel">
+        <h3>
+          Target: Google Cloud Spanner
+          <span id="tgt-origin-badge" class="badge b-muted">env</span>
+        </h3>
+        <div class="field"><label>GCP Project ID</label><input id="tgt-project" placeholder="e.g. your-gcp-project-id" /></div>
+        <div class="form-row-2">
+          <div class="field"><label>Spanner Instance ID</label><input id="tgt-instance" placeholder="e.g. your-spanner-instance" /></div>
+          <div class="field"><label>Spanner Database ID</label><input id="tgt-db" placeholder="e.g. your-spanner-db" /></div>
+        </div>
+        <div class="field">
+          <label>Authentication Mode</label>
+          <select id="tgt-auth-mode" onchange="toggleSpannerAuthFields()">
+            <option value="adc">Application Default Credentials (gcloud auth application-default login)</option>
+            <option value="service_account_json">Service Account JSON (Upload or Paste Key)</option>
+            <option value="credentials_file">Service Account Key File Path (Server / Docker)</option>
+            <option value="emulator">Local Spanner Emulator</option>
+          </select>
+        </div>
+        <div id="tgt-sa-json-box" class="field hidden">
+          <label>Service Account JSON <span id="tgt-sa-saved" class="muted"></span></label>
+          <input type="file" accept=".json,application/json" onchange="handleSaFileUpload(this)" style="margin-bottom:6px" />
+          <textarea id="tgt-sa-json" rows="3" placeholder='Paste GCP service account JSON or choose .json file above...'></textarea>
+        </div>
+        <div id="tgt-cred-path-box" class="field hidden">
+          <label>Credentials File Path</label>
+          <input id="tgt-cred-path" placeholder="/secrets/gcp-key.json" />
+        </div>
+        <div id="tgt-emulator-box" class="field hidden">
+          <label>Spanner Emulator Host</label>
+          <div style="display:flex;gap:8px">
+            <input id="tgt-emulator" placeholder="localhost:9010" style="flex:1" />
+            <button class="sec" type="button" onclick="initEmulatorDb()">Init Emulator DB</button>
+          </div>
+        </div>
+        <div class="row-actions" style="margin-top:10px">
+          <button class="sec" type="button" onclick="testConn('target')">Test Spanner Connection</button>
+          <button type="button" onclick="saveTargetConn()">Save Target</button>
+        </div>
+        <div id="tgt-test-result" class="conn-result hidden"></div>
+      </div>
+    </div>
+
+    <!-- Quick Start Bar -->
+    <div class="panel" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
+      <div id="conn-info" class="mono muted">Loading active connections...</div>
+      <div class="row-actions">
+        <button class="ok" type="button" onclick="saveBothAndStartMigration()">Save Both &amp; Start Migration →</button>
+        <button class="sec" type="button" onclick="resetConns()">Reset to .env Defaults</button>
+      </div>
+    </div>
+
+    <div class="grid-2">
       <div class="panel">
         <h3>Recent Jobs</h3>
         <table><thead><tr><th>Type</th><th>Status</th><th>Worker</th><th>Finished</th></tr></thead><tbody id="jobs-tbody"></tbody></table>
       </div>
-    </div>
-    <div class="panel">
-      <h3>State Machine History</h3>
-      <table><thead><tr><th>Time</th><th>From</th><th>To</th><th>Actor</th><th>Reason</th></tr></thead><tbody id="history-tbody"></tbody></table>
+      <div class="panel">
+        <h3>State Machine History</h3>
+        <table><thead><tr><th>Time</th><th>From</th><th>To</th><th>Actor</th><th>Reason</th></tr></thead><tbody id="history-tbody"></tbody></table>
+      </div>
     </div>
   </section>
 
@@ -295,7 +388,7 @@
     <h3 style="margin-top:0">New Migration Job</h3>
     <div class="field"><label>Migration Name</label><input id="cm-name" value="thales-mysql-to-spanner" /></div>
     <div class="field"><label>Source MySQL Database (blank = .env default)</label><input id="cm-src" placeholder="e.g. thales" /></div>
-    <div class="field"><label>Target Spanner Instance (blank = .env default)</label><input id="cm-inst" placeholder="thales-migration-dev" /></div>
+    <div class="field"><label>Target Spanner Instance (blank = saved / .env default)</label><input id="cm-inst" placeholder="e.g. your-spanner-instance" /></div>
     <div class="field"><label>Target Spanner Database (blank = .env default)</label><input id="cm-tgt" placeholder="e.g. thales" /></div>
     <div class="row-actions" style="justify-content:flex-end">
       <button class="sec" onclick="closeCreateModal()">Cancel</button>
@@ -352,14 +445,182 @@ function switchTab(name) {
 }
 
 async function init() {
+  await loadConnectionInfo();
+  await loadMigrations();
+}
+
+async function loadConnectionInfo() {
   try {
     const info = await api('/api/connections/info');
+    const s = info.source || {};
+    const t = info.target || {};
     document.getElementById('conn-info').innerHTML =
-      `Source: <b>${info.source.dsn}</b> (TLS: ${info.source.tls})<br>` +
-      `Target: <b>${info.target.path}</b><br>` +
+      `Active Source: <b>${s.dsn || '—'}</b> (TLS: ${s.tls ? 'ON' : 'OFF'})<br>` +
+      `Active Target: <b>${t.path || '—'}</b> (Auth: ${t.auth_mode || 'adc'})<br>` +
       `State Store: <b>${info.state_store.backend}</b> · Mode: <b>${info.state_store.execution_mode}</b>`;
+
+    document.getElementById('src-host').value = s.host || '';
+    document.getElementById('src-port').value = s.port || 3306;
+    document.getElementById('src-user').value = s.user || '';
+    document.getElementById('src-pass').value = '';
+    document.getElementById('src-pass').placeholder = s.has_password ? '•••••• (saved — leave blank to keep)' : 'Enter MySQL password';
+    document.getElementById('src-db').value = s.database || '';
+    document.getElementById('src-ssl').checked = !!s.ssl_enabled;
+    document.getElementById('src-ssl-ca').value = s.ssl_ca || '';
+    const sb = document.getElementById('src-origin-badge');
+    sb.textContent = s.origin === 'ui_saved' ? 'saved in UI' : '.env default';
+    sb.className = 'badge ' + (s.origin === 'ui_saved' ? 'b-info' : 'b-muted');
+
+    document.getElementById('tgt-project').value = t.project || '';
+    document.getElementById('tgt-instance').value = t.instance || '';
+    document.getElementById('tgt-db').value = t.database || '';
+    document.getElementById('tgt-auth-mode').value = t.auth_mode || 'adc';
+    document.getElementById('tgt-cred-path').value = t.credentials_path || '';
+    document.getElementById('tgt-emulator').value = t.emulator_host || '';
+    document.getElementById('tgt-sa-json').value = '';
+    document.getElementById('tgt-sa-saved').textContent = t.has_credentials_json
+      ? `(saved: ${t.service_account_email || 'service account'} — leave blank to keep)`
+      : '';
+    const tb = document.getElementById('tgt-origin-badge');
+    tb.textContent = t.origin === 'ui_saved' ? 'saved in UI' : '.env default';
+    tb.className = 'badge ' + (t.origin === 'ui_saved' ? 'b-info' : 'b-muted');
+    toggleSpannerAuthFields();
   } catch (e) { toast(e.message, true); }
-  await loadMigrations();
+}
+
+function toggleSpannerAuthFields() {
+  const mode = document.getElementById('tgt-auth-mode').value;
+  document.getElementById('tgt-sa-json-box').classList.toggle('hidden', mode !== 'service_account_json');
+  document.getElementById('tgt-cred-path-box').classList.toggle('hidden', mode !== 'credentials_file');
+  document.getElementById('tgt-emulator-box').classList.toggle('hidden', mode !== 'emulator');
+}
+
+function handleSaFileUpload(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const text = String(reader.result || '');
+    document.getElementById('tgt-sa-json').value = text;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed.project_id && !document.getElementById('tgt-project').value.trim()) {
+        document.getElementById('tgt-project').value = parsed.project_id;
+      }
+      toast(`Loaded service account key (${parsed.client_email || file.name})`);
+    } catch {
+      toast('Selected file is not valid JSON', true);
+    }
+  };
+  reader.readAsText(file);
+}
+
+function collectSourcePayload() {
+  const p = {
+    host: document.getElementById('src-host').value.trim(),
+    port: Number(document.getElementById('src-port').value) || 3306,
+    user: document.getElementById('src-user').value.trim(),
+    database: document.getElementById('src-db').value.trim(),
+    ssl_enabled: document.getElementById('src-ssl').checked,
+    ssl_ca: document.getElementById('src-ssl-ca').value.trim(),
+  };
+  const pass = document.getElementById('src-pass').value;
+  if (pass) p.password = pass;
+  return p;
+}
+
+function collectTargetPayload() {
+  const mode = document.getElementById('tgt-auth-mode').value;
+  const p = {
+    project: document.getElementById('tgt-project').value.trim(),
+    instance: document.getElementById('tgt-instance').value.trim(),
+    database: document.getElementById('tgt-db').value.trim(),
+    auth_mode: mode,
+    credentials_path: document.getElementById('tgt-cred-path').value.trim(),
+    emulator_host: document.getElementById('tgt-emulator').value.trim(),
+  };
+  const sa = document.getElementById('tgt-sa-json').value.trim();
+  if (sa) p.credentials_json = sa;
+  return p;
+}
+
+async function saveSourceConn() {
+  try {
+    await api('/api/connections/source', {method:'PUT', body:JSON.stringify(collectSourcePayload())});
+    toast('Saved MySQL Workbench source connection');
+    await loadConnectionInfo();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveTargetConn() {
+  try {
+    await api('/api/connections/target', {method:'PUT', body:JSON.stringify(collectTargetPayload())});
+    toast('Saved Cloud Spanner target connection');
+    await loadConnectionInfo();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadSourceDatabases() {
+  const box = document.getElementById('src-test-result');
+  box.className = 'conn-result';
+  box.textContent = 'Connecting to MySQL to list databases...';
+  try {
+    const r = await api('/api/connections/source/databases', {method:'POST', body:JSON.stringify(collectSourcePayload())});
+    if (!r.ok) {
+      box.className = 'conn-result err';
+      box.innerHTML = `${badge('FAILED', 'err')} <span class="mono">${r.error}</span>`;
+      return;
+    }
+    const dl = document.getElementById('src-db-list');
+    dl.innerHTML = (r.databases || []).map(d => `<option value="${d}"></option>`).join('');
+    if (r.databases.length && !document.getElementById('src-db').value.trim()) {
+      document.getElementById('src-db').value = r.databases[0];
+    }
+    box.className = 'conn-result ok';
+    box.innerHTML = `${badge('DATABASES LOADED', 'ok')} Found ${r.databases.length}: <span class="mono">${r.databases.join(', ') || '(none)'}</span>`;
+  } catch (e) {
+    box.className = 'conn-result err';
+    box.textContent = e.message;
+  }
+}
+
+async function initEmulatorDb() {
+  try {
+    await saveTargetConn();
+    const r = await api('/api/connections/emulator/init', {method:'POST'});
+    toast(`Emulator ready: ${r.instance}/${r.database} (created: ${(r.created||[]).join(', ') || 'already exists'})`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function resetConns() {
+  try {
+    await api('/api/connections/reset', {method:'POST'});
+    toast('Reset connections to .env defaults');
+    await loadConnectionInfo();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveBothAndStartMigration() {
+  try {
+    const src = collectSourcePayload();
+    const tgt = collectTargetPayload();
+    await api('/api/connections/source', {method:'PUT', body:JSON.stringify(src)});
+    await api('/api/connections/target', {method:'PUT', body:JSON.stringify(tgt)});
+    await loadConnectionInfo();
+    const m = await api('/api/migrations', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: `${src.database || 'mysql'}-to-${tgt.database || 'spanner'}`,
+        source_database: src.database || null,
+        target_instance: tgt.instance || null,
+        target_database: tgt.database || null,
+      })
+    });
+    currentMigId = m.id;
+    toast(`Saved connections & created migration ${m.name}`);
+    await loadMigrations();
+    switchTab('schema');
+  } catch (e) { toast(e.message, true); }
 }
 
 async function loadMigrations() {
@@ -439,11 +700,31 @@ function renderSnapshot(s) {
 }
 
 async function testConn(which) {
+  const box = document.getElementById(which === 'source' ? 'src-test-result' : 'tgt-test-result');
+  box.className = 'conn-result';
+  box.textContent = `Testing ${which === 'source' ? 'MySQL Workbench' : 'Cloud Spanner'} connection...`;
   try {
-    const r = await api(`/api/connections/${which}/test`, {method:'POST', body:'{}'});
-    document.getElementById('conn-results').innerHTML =
-      `${which.toUpperCase()}: ${badge(r.ok?'CONNECTED':'FAILED', r.ok?'ok':'err')} <span class="mono muted">${JSON.stringify(r)}</span>`;
-  } catch (e) { toast(e.message, true); }
+    const payload = which === 'source' ? collectSourcePayload() : collectTargetPayload();
+    const r = await api(`/api/connections/${which}/test`, {method:'POST', body:JSON.stringify(payload)});
+    if (!r.ok) {
+      box.className = 'conn-result err';
+      box.innerHTML = `${badge('FAILED', 'err')} <span class="mono">${r.error || JSON.stringify(r)}</span>`;
+      return;
+    }
+    box.className = 'conn-result ok';
+    if (which === 'source') {
+      const cdcBadge = r.cdc_ready === true ? badge('CDC READY', 'ok') : (r.cdc_ready === false ? badge('CDC NOT READY', 'warn') : '');
+      const tbls = (r.table_names || []).length ? `<br>Tables (${r.tables}): <span class="mono">${r.table_names.join(', ')}</span>` : `<br>Tables: <b>${r.tables ?? 0}</b>`;
+      const bl = r.binlog_position ? `<br>Binlog: <span class="mono">${r.binlog_position.file}:${r.binlog_position.position}</span>` : '';
+      box.innerHTML = `${badge('CONNECTED', 'ok')} ${cdcBadge} <b>MySQL ${r.version || ''}</b> · DB: <span class="mono">${r.database || '(none)'}</span>${tbls}${bl}`;
+    } else {
+      const tbls = (r.table_names || []).length ? `<br>Existing Tables (${r.tables}): <span class="mono">${r.table_names.join(', ')}</span>` : `<br>Existing Tables: <b>${r.tables ?? 0}</b>`;
+      box.innerHTML = `${badge('CONNECTED', 'ok')} ${r.emulator ? badge('EMULATOR', 'info') : badge('CLOUD SPANNER', 'info')} <span class="mono">${r.instance}/${r.database}</span>${tbls}`;
+    }
+  } catch (e) {
+    box.className = 'conn-result err';
+    box.textContent = e.message;
+  }
 }
 
 // --- Schema & DDL ---

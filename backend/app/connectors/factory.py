@@ -12,16 +12,18 @@ CdcStreamFactory = Callable[..., Any]
 
 def _default_source(migration_options: dict[str, Any]) -> Any:
     from app.connectors.mysql_client import MySQLSource
+    from app.services.connection_store import get_effective_source_config
 
-    s: Settings = get_settings()
-    return MySQLSource.from_settings(s, database=migration_options.get("source_database"))
+    cfg = get_effective_source_config(overrides=migration_options)
+    return MySQLSource.from_config(cfg)
 
 
 def _default_target(migration_options: dict[str, Any]) -> Any:
     from app.connectors.spanner_client import SpannerTarget
+    from app.services.connection_store import get_effective_target_config
 
-    s: Settings = get_settings()
-    return SpannerTarget.from_settings(s, database=migration_options.get("target_database"))
+    cfg = get_effective_target_config(overrides=migration_options)
+    return SpannerTarget.from_config(cfg)
 
 
 _source_factory: SourceFactory = _default_source

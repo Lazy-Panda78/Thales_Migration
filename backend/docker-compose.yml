@@ -1,14 +1,12 @@
-# Thales MySQL -> Google Cloud Spanner Migration Control Plane
+# Enterprise MySQL -> Google Cloud Spanner Migration Control Plane
 #
 # Modes:
-#   1) Google Cloud SQL for PostgreSQL (direct IP in .env):
+#   1) Full stack out of the box (PostgreSQL state store + API/Dashboard + Background Worker/CDC):
 #        docker compose up --build
-#   2) Google Cloud SQL via Auth Proxy:
+#   2) Full self-contained offline demo (+ Seeded MySQL 8 with binlog CDC + Spanner Emulator):
+#        docker compose --profile demo up --build
+#   3) Google Cloud SQL for PostgreSQL via Auth Proxy:
 #        docker compose --profile cloudsql up --build
-#   3) Local PostgreSQL container (offline dev):
-#        docker compose --profile local-db up --build
-#   4) Full self-contained demo (Local Postgres + Seeded MySQL 8 + Spanner Emulator):
-#        docker compose --profile local-db --profile demo up --build
 
 x-app-common: &app-common
   build:
@@ -21,61 +19,73 @@ x-app-common: &app-common
     - "host.docker.internal:host-gateway"
   volumes:
     - ./secrets:/secrets:ro
+    - app_data:/app/data
   restart: unless-stopped
 
 services:
-  api:
-    <<: *app-common
-    container_name: thales-migration-api
-    ports:
-      - "8000:8000"
-    environment:
-      EXECUTION_MODE: ${EXECUTION_MODE:-worker}
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-
-  worker:
-    <<: *app-common
-    command: ["python", "-m", "app.worker"]
-    environment:
-      EXECUTION_MODE: worker
-    healthcheck:
-      disable: true
-
-  # Optional: Google Cloud SQL Auth Proxy (use when connecting to Cloud SQL for PostgreSQL without public IP allowlisting)
-  cloud-sql-proxy:
-    image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.14.1
-    profiles: ["cloudsql"]
-    command:
-      - "--address=0.0.0.0"
-      - "--port=5432"
-      - "--credentials-file=/secrets/gcp-key.json"
-      - "${CLOUD_SQL_CONNECTION_NAME}"
-    volumes:
-      - ./secrets:/secrets:ro
-    restart: unless-stopped
-
-  # Optional: Local PostgreSQL 16 state store for offline development & testing
+  # Control-plane PostgreSQL 16 state store (tracks migrations, checkpoints, validation reports, CDC heartbeats & saved connections)
   postgres:
     image: postgres:16-alpine
-    profiles: ["local-db"]
     container_name: thales-state-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-migration}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-migration}
       POSTGRES_DB: ${POSTGRES_DB:-migration_state}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_state_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-migration} -d ${POSTGRES_DB:-migration_state}"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 15
+    restart: unless-stopped
+
+  # FastAPI Control Plane + Interactive Migration Dashboard (http://localhost:8000)
+  api:
+    <<: *app-common
+    container_name: thales-migration-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${API_PORT:-8000}:8000"
+    environment:
+      EXECUTION_MODE: ${EXECUTION_MODE:-worker}
+      STATE_DB_URL: ${STATE_DB_URL:-postgresql+psycopg://migration:migration@postgres:5432/migration_state}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # Background Worker (Bulk Loader, Schema Agents, Data Validation & non-blocking Real-Time CDC streams)
+  worker:
+    <<: *app-common
+    container_name: thales-migration-worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["python", "-m", "app.worker"]
+    environment:
+      EXECUTION_MODE: worker
+      STATE_DB_URL: ${STATE_DB_URL:-postgresql+psycopg://migration:migration@postgres:5432/migration_state}
+    healthcheck:
+      disable: true
+
+  # Optional: Google Cloud SQL Auth Proxy (when using Google Cloud SQL for PostgreSQL)
+  cloud-sql-proxy:
+    image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.14.1
+    profiles: ["cloudsql"]
+    command:
+      - "--address=0.0.0.0"
+      - "--port=5432"
+      - "--credentials-file=/secrets/gcp-adc.json"
+      - "${CLOUD_SQL_CONNECTION_NAME:-your-project:region:instance}"
+    volumes:
+      - ./secrets:/secrets:ro
+    restart: unless-stopped
 
   # Optional: Demo MySQL 8.0 with row-based binlog enabled + 4 seeded tables (features, customers, products, orders)
   mysql-demo:
@@ -91,14 +101,14 @@ services:
       - "--enforce-gtid-consistency=ON"
       - "--binlog-expire-logs-seconds=604800"
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-changeme}
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-thales}
+      MYSQL_ROOT_PASSWORD: ${DEMO_MYSQL_PASSWORD:-changeme}
+      MYSQL_DATABASE: ${DEMO_MYSQL_DATABASE:-thales}
     ports:
       - "3307:3306"
     volumes:
       - ./seed/mysql_demo.sql:/docker-entrypoint-initdb.d/01_seed.sql:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_PASSWORD:-changeme}"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${DEMO_MYSQL_PASSWORD:-changeme}"]
       interval: 5s
       timeout: 5s
       retries: 15
@@ -114,3 +124,4 @@ services:
 
 volumes:
   pg_state_data:
+  app_data:

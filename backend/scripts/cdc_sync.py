@@ -63,7 +63,10 @@ def main() -> int:
     mysql_port = int(_env_first("MYSQL_PORT", default="3306"))
     mysql_user = _env_first("MYSQL_USER", default="root")
     mysql_password = _env_first("MYSQL_PASSWORD")
-    mysql_db = _env_first("MYSQL_DATABASE", default="b2b_software_migration")
+    mysql_db = _env_first("MYSQL_DATABASE")
+    if not mysql_db:
+        print("ERROR: Set MYSQL_DATABASE in your environment.", file=sys.stderr)
+        return 2
 
     if not mysql_password:
         print('ERROR: Set MYSQL_PASSWORD first: $env:MYSQL_PASSWORD = Read-Host "MySQL password"', file=sys.stderr)
@@ -78,9 +81,15 @@ def main() -> int:
         )
         return 2
 
-    project_id = _env_first("SPANNER_PROJECT", "SPANNER_PROJECT_ID", default="project-e5f241e4-291d-45a2-97c")
-    instance_id = _env_first("SPANNER_INSTANCE", "SPANNER_INSTANCE_ID", default="thales-migration-dev")
-    database_id = _env_first("SPANNER_DATABASE", "SPANNER_DATABASE_ID", default="b2b_software_migration")
+    project_id = _env_first("SPANNER_PROJECT", "SPANNER_PROJECT_ID")
+    instance_id = _env_first("SPANNER_INSTANCE", "SPANNER_INSTANCE_ID")
+    database_id = _env_first("SPANNER_DATABASE", "SPANNER_DATABASE_ID")
+    if not args.dry_run and not (project_id and instance_id and database_id):
+        print(
+            "ERROR: Set SPANNER_PROJECT, SPANNER_INSTANCE, and SPANNER_DATABASE in your environment.",
+            file=sys.stderr,
+        )
+        return 2
     creds_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
     if creds_path and not os.path.exists(creds_path):
         creds_path = None

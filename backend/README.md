@@ -1,87 +1,76 @@
 # Enterprise Database Migration Control Plane (`backend/`)
 
-Rule-based, agent-orchestrated FastAPI backend for migrating MySQL workloads to Google Cloud Spanner (Thales × GLA University).
+Deterministic, rule-based, agent-orchestrated FastAPI backend + live web dashboard for migrating active MySQL workloads to Google Cloud Spanner with near-zero downtime.
 
 ## Architecture & Agents
 
 | Module / Agent | File | Responsibility |
 |---|---|---|
+| **0. Runtime Connection Manager** | `app/services/connection_store.py`, `app/api/connections.py` | Configure, test, and save MySQL Workbench (with SSL/TLS) and Cloud Spanner (ADC / OAuth JSON / Service Account JSON / Emulator) directly from the UI without hardcoding secrets |
 | **1. Schema Discovery Agent** | `app/agents/schema_discovery.py` | Metadata-only inspection via MySQL `INFORMATION_SCHEMA` (+ binlog config) or offline SQLGlot DDL parsing |
 | **1b. Compatibility Agent** | `app/agents/compatibility.py` | Evaluates 35 deterministic rules (`app/rules/compatibility_rules.yaml`) across types, keys, FKs, indexes, objects & binlog |
 | **2. DDL Transformation Agent** | `app/agents/ddl_transformer.py` | Generates GoogleSQL Cloud Spanner DDL in FK topological order + exact column conversion metadata |
-| **2b. Schema Deployment Agent** | `app/agents/schema_deployer.py` | Idempotently deploys DDL to Cloud Spanner (skips tables/indexes already present on `thales-migration-dev`) |
+| **2b. Schema Deployment Agent** | `app/agents/schema_deployer.py` | Idempotently deploys DDL to Cloud Spanner (skips tables/indexes already present on target) |
 | **3. Bulk Migration Agent** | `app/agents/bulk_loader.py` | FK-ordered, keyset-paginated, parallel-partitioned bulk copy with Spanner mutation/byte guards, retries, poison-row isolation & resumable checkpoints |
-| **4. Data Validation Agent** | `app/agents/validator.py` | Multi-level validation: schema, row counts, **aggregates (`SUM`/`MIN`/`MAX`/`COUNT`/ENUM `GROUP BY`)**, **chunked canonical SHA-256 + XOR/SUM64 hashes**, boundary+random samples, and FK orphan checks |
-| **5. Migration Dashboard & SSE** | `app/static/index.html`, `app/api/migrations.py` | Built-in live dashboard served at `/` with Server-Sent Events (`/stream`), REST APIs (`/docs`), and live CDC start/stop/readiness & lag panel |
+| **4. Data Validation Agent** | `app/agents/validator.py` | 6-level validation: schema, row counts, **aggregates (`SUM`/`MIN`/`MAX`/`COUNT`/ENUM `GROUP BY`)**, **chunked canonical SHA-256 + XOR/SUM64 hashes**, boundary+random samples, and FK orphan checks |
+| **5. Migration Dashboard & SSE** | `app/static/index.html`, `app/api/migrations.py` | Built-in live dashboard at `/` with interactive MySQL/Spanner connection cards, Server-Sent Events (`/stream`), REST APIs (`/docs`), and live CDC start/stop/readiness & lag panel |
 | **6. Cutover & Recovery Agent** | `app/agents/cutover.py` | Automated readiness gates, interactive operator checklist, source freeze + final validation, and reconciliation-based rollback |
-| **7. Real-Time CDC Agent** | `app/agents/cdc_agent.py`, `app/api/cdc.py`, `app/services/cdc_monitor.py` | Integrated MySQL 8.0 ROW binlog -> Cloud Spanner CDC (`mysql-replication`): `INSERT`/`UPDATE`/PK-change/`DELETE`, `UNKNOWN_COL` normalization, retries, DLQ isolation, DB + JSON checkpointing, and MySQL binlog readiness inspection |
+| **7. Real-Time CDC Agent** | `app/agents/cdc_agent.py`, `app/api/cdc.py`, `app/services/cdc_monitor.py` | Integrated MySQL 8.0 ROW binlog → Cloud Spanner CDC (`mysql-replication`): `INSERT`/`UPDATE`/PK-change/`DELETE`, `UNKNOWN_COL` normalization, retries, DLQ isolation, DB + JSON checkpointing, and MySQL binlog readiness inspection |
 | **Orchestrator & Worker** | `app/orchestration/`, `app/worker.py` | Durable state machine + PostgreSQL `FOR UPDATE SKIP LOCKED` job queue with non-blocking CDC worker threads and stale-worker recovery |
 
-## Quick Start
+## Quick Start with Docker (Recommended)
 
-### 1. Configure `.env`
+### 1. Start the Full Control Plane Stack (One Command)
+```bash
+cd backend
+docker compose up --build
+```
+This boots:
+- **PostgreSQL 16** control-plane state store (`thales-state-postgres`)
+- **FastAPI API & Live Web Dashboard** at **http://localhost:8000/** (OpenAPI docs at **http://localhost:8000/docs**)
+- **Background Worker** (`thales-migration-worker`) for Bulk Migration, Validation, and non-blocking Real-Time CDC
+
+Then open **http://localhost:8000/** and enter your **MySQL Workbench** and **Google Cloud Spanner** credentials right in the UI — click **Test Connection** on both and **Save Both & Start Migration →**.
+
+### 2. Full Self-Contained Offline Demo (Seeded MySQL 8 + Spanner Emulator)
+```bash
+cd backend
+docker compose --profile demo up --build
+```
+- Source MySQL 8 (`mysql-demo`, port `3307`, user `root`, password `changeme`, DB `thales`) comes pre-seeded with `features`, `customers`, `products`, `orders` and `ROW` binlog enabled.
+- Target Spanner Emulator runs on `spanner-emulator:9010` (`localhost:9010`). Select **Local Spanner Emulator** in the Target card and click **Init Emulator DB**.
+
+### 3. Using Google Cloud SQL for PostgreSQL (Optional)
 ```bash
 cd backend
 cp .env.example .env
+# Set CLOUD_SQL_CONNECTION_NAME and STATE_DB_URL in .env, place credentials in backend/secrets/
+docker compose --profile cloudsql up --build
 ```
-Place your GCP service-account key at `backend/secrets/gcp-key.json` (git-ignored).
 
-### 2. Choose your PostgreSQL Control-Plane Store
-
-- **Google Cloud SQL for PostgreSQL (direct SSL):**
-  Set in `.env`:
-  ```env
-  STATE_DB_URL=postgresql+psycopg://<user>:<password>@<cloud-sql-ip>:5432/<db>?sslmode=require
-  ```
-  Run:
+## Authenticating Cloud Spanner Without Service Account Keys
+If your GCP organization enforces `iam.disableServiceAccountKeyCreation`:
+- **Option A (`gcloud` CLI):** Run `gcloud auth application-default login` and select **Application Default Credentials** in the dashboard.
+- **Option B (OAuth Desktop Client — no `gcloud` needed):**
   ```bash
-  docker compose up --build
+  python scripts/gcp_oauth_login.py --client-secrets-file /path/to/client_secret.json --project <YOUR_GCP_PROJECT_ID>
   ```
-- **Google Cloud SQL for PostgreSQL (via Auth Proxy — recommended if no public IP allowlist):**
-  Set in `.env`:
-  ```env
-  CLOUD_SQL_CONNECTION_NAME=<project>:<region>:<instance>
-  STATE_DB_URL=postgresql+psycopg://<user>:<password>@cloud-sql-proxy:5432/<db>
-  ```
-  Run:
-  ```bash
-  docker compose --profile cloudsql up --build
-  ```
-- **Local PostgreSQL + Demo MySQL + Spanner Emulator (zero-cost offline demo):**
-  ```bash
-  docker compose --profile local-db --profile demo up --build
-  ```
-  Then initialize the emulator database:
-  ```bash
-  curl -X POST http://localhost:8000/api/connections/emulator/init
-  ```
-
-Open the live dashboard at **http://localhost:8000/** and interactive OpenAPI docs at **http://localhost:8000/docs**.
+  Saves git-ignored `authorized_user` credentials to `backend/secrets/gcp-adc.json`, which works natively inside both the Dashboard and Docker (`/secrets/gcp-adc.json`).
 
 ## Running Real-Time CDC (Integrated & Standalone CLI)
 
-Real-time MySQL 8.0 binlog CDC (integrated from `Lazy-Panda78/Thales_Migration`) can be run in **two ways**:
-
-### Option A: Directly from the Dashboard / Control-Plane API (Recommended)
-- Check MySQL binlog readiness: `GET /api/migrations/{id}/cdc/readiness`
-- Start continuous CDC (auto-resumes from DB checkpoint, file checkpoint, or bulk start binlog boundary):
-  `POST /api/migrations/{id}/cdc/start` (`{"from_current": false, "dry_run": false}`)
-- Monitor lag, throughput, DLQ & checkpoint: `GET /api/migrations/{id}/cdc/status`
-- Stop cleanly with checkpoint flush: `POST /api/migrations/{id}/cdc/stop`
+### Option A: Directly from the Dashboard / API
+- `GET /api/migrations/{id}/cdc/readiness` — inspect MySQL binlog variables & active binlog position
+- `POST /api/migrations/{id}/cdc/start` — start continuous CDC (auto-resumes from DB checkpoint, file checkpoint, or bulk start binlog boundary)
+- `GET /api/migrations/{id}/cdc/status` — live lag, throughput, DLQ & per-table counters
+- `POST /api/migrations/{id}/cdc/stop` — graceful stop with checkpoint flush
 
 ### Option B: Standalone CLI Scripts (`backend/scripts/`)
-```powershell
-# 1. Inspect MySQL binlog readiness
+```bash
 python scripts/check_mysql_cdc.py
-
-# 2. Run standalone CDC (optionally pushing live heartbeats to the dashboard)
 python scripts/cdc_sync.py --from-current --api-url http://localhost:8000 --migration-id <MIGRATION_ID>
-
-# 3. Verify live INSERT / UPDATE / DELETE replication on synthetic customer_id=9999999
 python scripts/test_cdc_demo.py
 ```
-
-External CDC workers can also continue pushing heartbeats to `POST /api/migrations/{id}/cdc/heartbeat` or writing `CDC_CHECKPOINT_FILE`.
 
 ## Running Tests Locally
 ```bash

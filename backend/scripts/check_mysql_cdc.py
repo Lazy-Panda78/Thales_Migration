@@ -28,7 +28,7 @@ def main() -> int:
         port=int(os.getenv("MYSQL_PORT", "3306")),
         user=os.getenv("MYSQL_USER", "root"),
         password=password,
-        database=os.getenv("MYSQL_DATABASE", "b2b_software_migration"),
+        database=os.getenv("MYSQL_DATABASE", ""),
         ssl_ca=os.getenv("MYSQL_SSL_CA") or None,
     )
     try:

@@ -1,10 +1,13 @@
 """Cloud Spanner target adapter (GoogleSQL dialect). Works against the real instance or the emulator."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import threading
 from typing import Any, Sequence
 
+import google.auth
 from google.cloud import spanner
 from google.cloud.spanner_v1 import param_types
 
@@ -27,18 +30,46 @@ def _base_type(spanner_type: str) -> str:
 
 
 class SpannerTarget:
-    def __init__(self, project: str, instance_id: str, database_id: str, credentials_path: str | None = None,
-                 emulator_host: str | None = None):
+    def __init__(
+        self,
+        project: str,
+        instance_id: str,
+        database_id: str,
+        credentials_path: str | None = None,
+        emulator_host: str | None = None,
+        credentials_info: dict[str, Any] | None = None,
+    ):
+        self.emulator_host = emulator_host
         if emulator_host:
             os.environ["SPANNER_EMULATOR_HOST"] = emulator_host
+        else:
+            os.environ.pop("SPANNER_EMULATOR_HOST", None)
+
         self.project, self.instance_id, self.database_id = project, instance_id, database_id
-        key = (project, credentials_path, emulator_host)
+        info_hash = (
+            hashlib.sha256(json.dumps(credentials_info, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+            if credentials_info
+            else None
+        )
+        key = (project, credentials_path, info_hash, emulator_host)
         with _client_lock:
             client = _clients.get(key)
             if client is None:
-                if credentials_path and not emulator_host:
-                    client = spanner.Client.from_service_account_json(
-                        credentials_path, project=project, disable_builtin_metrics=True
+                if emulator_host:
+                    client = spanner.Client(project=project or "local-project", disable_builtin_metrics=True)
+                elif credentials_info:
+                    creds, detected_proj = google.auth.load_credentials_from_dict(credentials_info)
+                    client = spanner.Client(
+                        project=project or credentials_info.get("project_id") or credentials_info.get("quota_project_id") or detected_proj,
+                        credentials=creds,
+                        disable_builtin_metrics=True,
+                    )
+                elif credentials_path:
+                    creds, detected_proj = google.auth.load_credentials_from_file(credentials_path)
+                    client = spanner.Client(
+                        project=project or detected_proj or None,
+                        credentials=creds,
+                        disable_builtin_metrics=True,
                     )
                 else:
                     client = spanner.Client(project=project or None, disable_builtin_metrics=True)
@@ -54,6 +85,20 @@ class SpannerTarget:
             creds = None  # fall back to ADC
         return cls(s.spanner_project, s.spanner_instance, database or s.spanner_database, creds, s.spanner_emulator_host)
 
+    @classmethod
+    def from_config(cls, cfg: dict[str, Any]) -> "SpannerTarget":
+        creds_path = cfg.get("credentials_path")
+        if creds_path and not os.path.exists(creds_path):
+            creds_path = None
+        return cls(
+            project=cfg.get("project") or "",
+            instance_id=cfg["instance"],
+            database_id=cfg["database"],
+            credentials_path=creds_path,
+            emulator_host=cfg.get("emulator_host") or None,
+            credentials_info=cfg.get("credentials_info"),
+        )
+
     def close(self) -> None:  # client is shared/pooled
         return None
 
@@ -68,11 +113,20 @@ class SpannerTarget:
 
     def ping(self) -> dict[str, Any]:
         if not self.instance.exists():
-            return {"ok": False, "error": f"instance '{self.instance_id}' not found"}
+            return {"ok": False, "error": f"instance '{self.instance_id}' not found in project '{self.project}'"}
         if not self.database.exists():
-            return {"ok": False, "error": f"database '{self.database_id}' not found"}
+            return {"ok": False, "error": f"database '{self.database_id}' not found in instance '{self.instance_id}'"}
         self.execute("SELECT 1")
-        return {"ok": True, "instance": self.instance_id, "database": self.database_id, "tables": len(self.list_tables())}
+        tbls = sorted(self.list_tables())
+        return {
+            "ok": True,
+            "project": self.project,
+            "instance": self.instance_id,
+            "database": self.database_id,
+            "tables": len(tbls),
+            "table_names": tbls[:25],
+            "emulator": bool(self.emulator_host),
+        }
 
     # ------------------------------------------------------------------ schema introspection
     def list_tables(self) -> set[str]:

@@ -35,8 +35,8 @@ class Settings(BaseSettings):
 
     # --- target: Cloud Spanner ----------------------------------------------------
     spanner_project: str = ""
-    spanner_instance: str = "thales-migration-dev"
-    spanner_database: str = "thales"
+    spanner_instance: str = ""
+    spanner_database: str = ""
     spanner_emulator_host: str | None = None
     google_application_credentials: str | None = None
     spanner_ddl_timeout_seconds: int = 1200

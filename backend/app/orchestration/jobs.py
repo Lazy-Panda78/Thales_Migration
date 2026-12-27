@@ -152,6 +152,7 @@ def execute_job(job_id: str) -> dict[str, Any]:
         mig_options = {
             **dict(migration.options or {}),
             "source_database": migration.source_database,
+            "target_instance": migration.target_instance,
             "target_database": migration.target_database,
         }
         actor = job.requested_by

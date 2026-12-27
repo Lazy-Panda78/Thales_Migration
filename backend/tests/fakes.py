@@ -72,7 +72,13 @@ class FakeSource:
         }
 
     def ping(self) -> dict[str, Any]:
-        return {"ok": True, "version": "8.0.36-fake", "flavor": "FakeMySQL", "database": self.database, "tables": len(self.tables_data)}
+        return {
+            "ok": True, "version": "8.0.36-fake", "flavor": "FakeMySQL",
+            "database": self.database, "tables": len(self.tables_data), "table_names": sorted(self.tables_data.keys()),
+        }
+
+    def list_databases(self) -> list[str]:
+        return [self.database, "b2b_software_migration"]
 
     def close(self) -> None:
         return None
@@ -246,7 +252,7 @@ class FakeTarget:
         self.transient_failures_remaining: int = 0
 
     def ping(self) -> dict[str, Any]:
-        return {"ok": True, "instance": "thales-migration-dev", "database": "thales", "tables": len(self.tables)}
+        return {"ok": True, "instance": "test-spanner-instance", "database": "thales", "tables": len(self.tables)}
 
     def close(self) -> None:
         return None

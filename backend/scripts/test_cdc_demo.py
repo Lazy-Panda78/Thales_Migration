@@ -67,16 +67,23 @@ def main() -> int:
         print(f"ERROR: SPANNER_EMULATOR_HOST is set to '{emulator_host}'. Pass --allow-emulator or unset it.", file=sys.stderr)
         return 2
 
-    project_id = _env_first("SPANNER_PROJECT", "SPANNER_PROJECT_ID", default="project-e5f241e4-291d-45a2-97c")
-    instance_id = _env_first("SPANNER_INSTANCE", "SPANNER_INSTANCE_ID", default="thales-migration-dev")
-    database_id = _env_first("SPANNER_DATABASE", "SPANNER_DATABASE_ID", default="b2b_software_migration")
+    project_id = _env_first("SPANNER_PROJECT", "SPANNER_PROJECT_ID")
+    instance_id = _env_first("SPANNER_INSTANCE", "SPANNER_INSTANCE_ID")
+    database_id = _env_first("SPANNER_DATABASE", "SPANNER_DATABASE_ID")
+    mysql_db = _env_first("MYSQL_DATABASE")
+    if not (project_id and instance_id and database_id and mysql_db):
+        print(
+            "ERROR: Set MYSQL_DATABASE, SPANNER_PROJECT, SPANNER_INSTANCE, and SPANNER_DATABASE in your environment.",
+            file=sys.stderr,
+        )
+        return 2
 
     conn = pymysql.connect(
         host=os.getenv("MYSQL_HOST", "localhost"),
         port=int(os.getenv("MYSQL_PORT", "3306")),
         user=os.getenv("MYSQL_USER", "root"),
         password=password,
-        database=os.getenv("MYSQL_DATABASE", "b2b_software_migration"),
+        database=mysql_db,
         charset="utf8mb4",
     )
     creds = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import random
+import ssl
 import threading
 from contextlib import contextmanager
 from typing import Any, Iterator, Sequence
@@ -17,11 +18,12 @@ from app.connectors.base import ROW_COUNT_KEY, AggSpec
 class MySQLSource:
     def __init__(
         self, host: str, port: int, user: str, password: str, database: str,
-        ssl_ca: str | None = None, connect_timeout: int = 10, read_timeout: int = 600,
+        ssl_ca: str | None = None, ssl_enabled: bool = False, connect_timeout: int = 10, read_timeout: int = 600,
     ):
         self.host, self.port, self.user, self._password = host, port, user, password
         self.database = database
         self.ssl_ca = ssl_ca
+        self.ssl_enabled = bool(ssl_enabled or ssl_ca)
         self.connect_timeout, self.read_timeout = connect_timeout, read_timeout
         self._conn: pymysql.connections.Connection | None = None
         self._lock = threading.Lock()
@@ -31,18 +33,40 @@ class MySQLSource:
         return cls(
             host=s.mysql_host, port=s.mysql_port, user=s.mysql_user,
             password=s.mysql_password.get_secret_value(), database=database or s.mysql_database,
-            ssl_ca=s.mysql_ssl_ca, connect_timeout=s.mysql_connect_timeout, read_timeout=s.mysql_read_timeout,
+            ssl_ca=s.mysql_ssl_ca, ssl_enabled=bool(s.mysql_ssl_ca),
+            connect_timeout=s.mysql_connect_timeout, read_timeout=s.mysql_read_timeout,
+        )
+
+    @classmethod
+    def from_config(cls, cfg: dict[str, Any]) -> "MySQLSource":
+        return cls(
+            host=cfg["host"],
+            port=int(cfg["port"]),
+            user=cfg["user"],
+            password=cfg.get("password") or "",
+            database=cfg.get("database") or "",
+            ssl_ca=cfg.get("ssl_ca") or None,
+            ssl_enabled=bool(cfg.get("ssl_enabled") or cfg.get("ssl_ca")),
+            connect_timeout=int(cfg.get("connect_timeout", 10)),
+            read_timeout=int(cfg.get("read_timeout", 600)),
         )
 
     # ------------------------------------------------------------------ connection
     def _connect(self) -> pymysql.connections.Connection:
         kwargs: dict[str, Any] = dict(
-            host=self.host, port=self.port, user=self.user, password=self._password, database=self.database,
+            host=self.host, port=self.port, user=self.user, password=self._password,
             charset="utf8mb4", connect_timeout=self.connect_timeout, read_timeout=self.read_timeout,
             autocommit=True, init_command="SET time_zone = '+00:00'",
         )
+        if self.database:
+            kwargs["database"] = self.database
         if self.ssl_ca:
             kwargs["ssl"] = {"ca": self.ssl_ca}
+        elif self.ssl_enabled:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            kwargs["ssl"] = ctx
         return pymysql.connect(**kwargs)
 
     @property
@@ -87,13 +111,26 @@ class MySQLSource:
         rows = self.query_tuples(sql, params)
         return rows[0][0] if rows else None
 
+    def list_databases(self) -> list[str]:
+        system_dbs = {"information_schema", "mysql", "performance_schema", "sys"}
+        rows = self.query_tuples("SHOW DATABASES")
+        return sorted(str(r[0]) for r in rows if str(r[0]).lower() not in system_dbs)
+
     def ping(self) -> dict[str, Any]:
         row = self.query("SELECT VERSION() AS version, @@version_comment AS comment, DATABASE() AS db")[0]
-        tables = self.scalar(
-            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s AND TABLE_TYPE = 'BASE TABLE'",
+        table_rows = self.query_tuples(
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
             (self.database,),
         )
-        return {"ok": True, "version": row["version"], "flavor": row["comment"], "database": row["db"], "tables": int(tables or 0)}
+        table_names = [str(r[0]) for r in table_rows]
+        return {
+            "ok": True,
+            "version": row["version"],
+            "flavor": row["comment"],
+            "database": row["db"] or self.database,
+            "tables": len(table_names),
+            "table_names": table_names[:25],
+        }
 
     # ------------------------------------------------------------------ data access
     def count(self, table: str) -> int:

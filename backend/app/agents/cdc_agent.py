@@ -268,8 +268,10 @@ class _PyMySqlBinlogStream:
         log_pos: int,
         tables: list[str],
         ssl_ca: str | None = None,
+        ssl_enabled: bool = False,
         heartbeat_seconds: float = 2.0,
     ):
+        import ssl as _ssl
         from pymysqlreplication import BinLogStreamReader
         from pymysqlreplication.event import HeartbeatLogEvent
         from pymysqlreplication.row_event import DeleteRowsEvent, UpdateRowsEvent, WriteRowsEvent
@@ -287,6 +289,11 @@ class _PyMySqlBinlogStream:
         }
         if ssl_ca:
             conn_settings["ssl"] = {"ca": ssl_ca}
+        elif ssl_enabled:
+            ctx = _ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = _ssl.CERT_NONE
+            conn_settings["ssl"] = ctx
         ctl_settings = {**conn_settings, "database": database}
 
         self._reader = BinLogStreamReader(
@@ -428,6 +435,7 @@ class CDCAgent:
                 user = getattr(source, "user", cfg.mysql_user)
                 password = getattr(source, "_password", cfg.mysql_password.get_secret_value())
                 ssl_ca = getattr(source, "ssl_ca", cfg.mysql_ssl_ca)
+                ssl_enabled = bool(getattr(source, "ssl_enabled", False) or ssl_ca)
                 stream_obj = _PyMySqlBinlogStream(
                     host=host,
                     port=port,
@@ -439,6 +447,7 @@ class CDCAgent:
                     log_pos=cur_pos,
                     tables=list(specs.keys()),
                     ssl_ca=ssl_ca,
+                    ssl_enabled=ssl_enabled,
                     heartbeat_seconds=min(2.0, cfg.cdc_heartbeat_interval_seconds),
                 )
 

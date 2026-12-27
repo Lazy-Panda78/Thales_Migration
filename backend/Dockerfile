@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Minimal OS libs (psycopg binary wheel + cryptography work out of the box)
+# Minimal OS libs (curl for container healthcheck; psycopg binary wheel + cryptography work out of the box)
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -14,8 +14,13 @@ COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
 COPY app ./app
+COPY scripts ./scripts
+COPY docs ./docs
+COPY seed ./seed
 
-RUN useradd -m -u 10001 appuser && chown -R appuser:appuser /app
+RUN mkdir -p /app/data /secrets \
+    && useradd -m -u 10001 appuser \
+    && chown -R appuser:appuser /app /secrets
 USER appuser
 
 EXPOSE 8000

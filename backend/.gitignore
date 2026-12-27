@@ -1,10 +1,14 @@
 .venv/
+venv/
 __pycache__/
 *.pyc
 .pytest_cache/
 .env
+.env.*
+!.env.example
 *.db
 *.db-shm
 *.db-wal
-secrets/*.json
+secrets/
+client_secret*.json
 .cdc_checkpoint.json*

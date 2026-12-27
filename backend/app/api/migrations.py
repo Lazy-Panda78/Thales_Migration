@@ -27,6 +27,7 @@ from app.models import (
 from app.orchestration.jobs import dispatch_if_inline, enqueue_job, request_stop_active_jobs
 from app.orchestration.state_machine import InvalidStateTransition, transition
 from app.services.cdc_monitor import get_cdc_status
+from app.services.connection_store import get_effective_source_config, get_effective_target_config
 from app.services.events import audit, latest_artifact
 
 router = APIRouter(prefix="/api/migrations", tags=["migrations"])
@@ -155,12 +156,13 @@ def create_migration(
     db: Session = Depends(get_db),
     actor: str = Depends(get_actor),
 ) -> dict[str, Any]:
-    s = get_settings()
+    src_cfg = get_effective_source_config(session=db)
+    tgt_cfg = get_effective_target_config(session=db)
     mig = Migration(
         name=body.name,
-        source_database=body.source_database or s.mysql_database,
-        target_instance=body.target_instance or s.spanner_instance,
-        target_database=body.target_database or s.spanner_database,
+        source_database=body.source_database or src_cfg["database"],
+        target_instance=body.target_instance or tgt_cfg["instance"],
+        target_database=body.target_database or tgt_cfg["database"],
         state="CREATED",
         options=body.options,
     )

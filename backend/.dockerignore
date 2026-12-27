@@ -4,8 +4,12 @@ __pycache__
 *.pyc
 .pytest_cache
 .env
+.env.*
 *.db
 *.db-shm
 *.db-wal
 secrets/
+client_secret*.json
+.cdc_checkpoint.json*
 .git
+tests/

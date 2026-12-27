@@ -214,3 +214,14 @@ class ManualCheck(Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ConnectionConfig(Base):
+    """Runtime source (MySQL) and target (Cloud Spanner) connection profiles shared by API and worker."""
+
+    __tablename__ = "connection_configs"
+
+    slot: Mapped[str] = mapped_column(String(20), primary_key=True)  # 'source' | 'target'
+    config: Mapped[dict[str, Any]] = mapped_column(JsonType, default=dict)
+    updated_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

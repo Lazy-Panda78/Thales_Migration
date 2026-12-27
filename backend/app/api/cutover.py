@@ -76,7 +76,12 @@ def approve_cutover(
     actor: str = Depends(get_actor),
 ) -> dict[str, Any]:
     body = body or CutoverApproveRequest()
-    opts = {**dict(mig.options or {}), "source_database": mig.source_database, "target_database": mig.target_database}
+    opts = {
+        **dict(mig.options or {}),
+        "source_database": mig.source_database,
+        "target_instance": mig.target_instance,
+        "target_database": mig.target_database,
+    }
     src = make_source(opts)
     tgt = make_target(opts)
     try:
@@ -126,7 +131,12 @@ def rollback_cutover(
 ) -> dict[str, Any]:
     if mig.state == "COMPLETED":
         raise HTTPException(status_code=409, detail="Migration is already COMPLETED; rollback requires manual intervention.")
-    opts = {**dict(mig.options or {}), "source_database": mig.source_database, "target_database": mig.target_database}
+    opts = {
+        **dict(mig.options or {}),
+        "source_database": mig.source_database,
+        "target_instance": mig.target_instance,
+        "target_database": mig.target_database,
+    }
     src = make_source(opts)
     tgt = make_target(opts)
     try:

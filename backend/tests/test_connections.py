@@ -1,0 +1,105 @@
+"""Tests for runtime MySQL Workbench & Cloud Spanner connection setup APIs."""
+from __future__ import annotations
+
+import json
+
+from app.services.connection_store import get_effective_source_config, get_effective_target_config
+
+
+def test_source_connection_save_preserve_password_and_never_leak(env):
+    c = env["client"]
+
+    # Save MySQL Workbench connection
+    r = c.put(
+        "/api/connections/source",
+        json={
+            "host": "10.20.30.40",
+            "port": 3307,
+            "user": "thales_user",
+            "password": "super-secret-password",
+            "database": "b2b_software_migration",
+            "ssl_enabled": True,
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["saved"] is True
+    assert body["source"]["origin"] == "ui_saved"
+    assert body["source"]["host"] == "10.20.30.40"
+    assert body["source"]["port"] == 3307
+    assert body["source"]["has_password"] is True
+    assert body["source"]["tls"] is True
+    assert "password" not in body["source"]
+
+    # Updating database without sending password must preserve stored password
+    r2 = c.put(
+        "/api/connections/source",
+        json={"host": "10.20.30.40", "port": 3307, "user": "thales_user", "database": "thales_prod"},
+    )
+    assert r2.status_code == 200
+    eff = get_effective_source_config()
+    assert eff["database"] == "thales_prod"
+    assert eff["password"] == "super-secret-password"
+
+    # GET /info never exposes password
+    info = c.get("/api/connections/info").json()
+    assert "password" not in info["source"]
+    assert info["source"]["database"] == "thales_prod"
+
+    # List databases endpoint works
+    dbs = c.post("/api/connections/source/databases", json={"host": "10.20.30.40"}).json()
+    assert dbs["ok"] is True
+    assert "b2b_software_migration" in dbs["databases"]
+
+
+def test_target_connection_service_account_validation_and_migration_inheritance(env):
+    c = env["client"]
+
+    # Reject invalid service account JSON
+    bad = c.put(
+        "/api/connections/target",
+        json={"auth_mode": "service_account_json", "credentials_json": '{"not": "valid"}'},
+    )
+    assert bad.status_code == 400
+
+    fake_sa = json.dumps(
+        {
+            "type": "service_account",
+            "project_id": "test-gcp-project",
+            "client_email": "migrator@test-gcp-project.iam.gserviceaccount.com",
+            "private_key": "dummy-private-key-for-unit-test",
+        }
+    )
+    ok = c.put(
+        "/api/connections/target",
+        json={
+            "instance": "test-spanner-instance",
+            "database": "test_target_db",
+            "auth_mode": "service_account_json",
+            "credentials_json": fake_sa,
+        },
+    )
+    assert ok.status_code == 200
+    tgt = ok.json()["target"]
+    assert tgt["origin"] == "ui_saved"
+    assert tgt["project"] == "test-gcp-project"
+    assert tgt["has_credentials_json"] is True
+    assert tgt["service_account_email"] == "migrator@test-gcp-project.iam.gserviceaccount.com"
+    assert "private_key" not in json.dumps(tgt)
+
+    # Effective internal config holds parsed credentials_info
+    eff_t = get_effective_target_config()
+    assert eff_t["credentials_info"]["client_email"] == "migrator@test-gcp-project.iam.gserviceaccount.com"
+
+    # New migration automatically inherits saved source & target databases/instance
+    c.put("/api/connections/source", json={"database": "test_source_db"})
+    mig = c.post("/api/migrations", json={"name": "inherited-mig"}).json()
+    assert mig["source_database"] == "test_source_db"
+    assert mig["target_instance"] == "test-spanner-instance"
+    assert mig["target_database"] == "test_target_db"
+
+    # Reset restores .env defaults
+    rst = c.post("/api/connections/reset")
+    assert rst.status_code == 200
+    assert rst.json()["source"]["origin"] == "env"
+    assert rst.json()["target"]["origin"] == "env"
