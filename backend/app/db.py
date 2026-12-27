@@ -31,8 +31,8 @@ def init_engine(url: str | None = None) -> Engine:
             kwargs["poolclass"] = StaticPool
     else:
         kwargs.update(pool_size=10, max_overflow=20, pool_recycle=1800)
-        if url.startswith("postgresql+psycopg") and ("pooler." in url or "pgbouncer=true" in url):
-            # PgBouncer / Supabase pooler: server-side prepared statements are not safe.
+        if url.startswith("postgresql+psycopg") and ("pooler." in url or "pgbouncer=true" in url or ":6432/" in url):
+            # PgBouncer (Azure Postgres Flexible Server / Supabase / Neon): server-side prepared statements are not safe.
             kwargs["connect_args"] = {"prepare_threshold": None}
             url = url.replace("&pgbouncer=true", "").replace("?pgbouncer=true", "")
     _engine = create_engine(url, **kwargs)

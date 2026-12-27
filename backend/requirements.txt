@@ -1,12 +1,27 @@
+# Web API & ASGI Server (local, Docker, Azure App Service / Container Apps)
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.30
+gunicorn>=22.0
 pydantic>=2.7,<3
 pydantic-settings>=2.3
+python-dotenv>=1.0
+
+# Control-Plane State Store (PostgreSQL / Azure Postgres / Cloud SQL / SQLite)
 SQLAlchemy>=2.0.30,<2.1
 psycopg[binary]>=3.1.19
+
+# Source Database (MySQL + Real-Time Binlog CDC + TLS)
 PyMySQL>=1.1.1
 mysql-replication>=1.0.0
-cryptography>=42  # PyMySQL caching_sha2_password / TLS
+cryptography>=42  # PyMySQL caching_sha2_password & SSL/TLS
+
+# Target Database (Google Cloud Spanner + OAuth / ADC / Service Account Auth)
 google-cloud-spanner>=3.46
+google-auth>=2.29
+google-api-core>=2.19
+
+# Schema Parsing, Rules, CLI Scripts & Timezones
 PyYAML>=6.0
 sqlglot>=25.0,<27
+requests>=2.31
+tzdata>=2024.1

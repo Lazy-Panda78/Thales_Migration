@@ -40,7 +40,14 @@ docker compose --profile demo up --build
 - Source MySQL 8 (`mysql-demo`, port `3307`, user `root`, password `changeme`, DB `thales`) comes pre-seeded with `features`, `customers`, `products`, `orders` and `ROW` binlog enabled.
 - Target Spanner Emulator runs on `spanner-emulator:9010` (`localhost:9010`). Select **Local Spanner Emulator** in the Target card and click **Init Emulator DB**.
 
-### 3. Using Google Cloud SQL for PostgreSQL (Optional)
+### 3. Deploying on Microsoft Azure (VM, Container Apps, or App Service)
+- **Azure VM (Docker Compose):** Run `docker compose up --build` directly on the VM (runs PostgreSQL 16 + API + Worker with persistent volume).
+- **Azure Container Apps / Azure App Service (PaaS):**
+  - Build/push `backend/Dockerfile` to Azure Container Registry (`Dockerfile` honors Azure's `PORT` env var automatically).
+  - Point `STATE_DB_URL` at **Azure Database for PostgreSQL Flexible Server** (with `?sslmode=require`; built-in PgBouncer port `6432` is also supported automatically).
+  - Use `EXECUTION_MODE=inline` for a single web container, or `EXECUTION_MODE=worker` when running separate `api` and `worker` containers.
+
+### 4. Using Google Cloud SQL for PostgreSQL (Optional)
 ```bash
 cd backend
 cp .env.example .env
