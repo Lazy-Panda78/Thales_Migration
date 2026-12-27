@@ -98,6 +98,28 @@ def test_target_connection_service_account_validation_and_migration_inheritance(
     assert mig["target_instance"] == "test-spanner-instance"
     assert mig["target_database"] == "test_target_db"
 
+    # Manual OAuth fields mode (no JSON required)
+    om = c.put(
+        "/api/connections/target",
+        json={
+            "project": "test-gcp-project",
+            "instance": "test-spanner-instance",
+            "database": "test_target_db",
+            "auth_mode": "oauth_manual",
+            "oauth_client_id": "12345.apps.googleusercontent.com",
+            "oauth_client_secret": "test-secret",
+            "oauth_refresh_token": "1//test-refresh-token",
+        },
+    )
+    assert om.status_code == 200
+    om_t = om.json()["target"]
+    assert om_t["auth_mode"] == "oauth_manual"
+    assert om_t["oauth_client_id"] == "12345.apps.googleusercontent.com"
+    assert om_t["has_oauth_secret"] is True
+    assert om_t["has_oauth_refresh_token"] is True
+    assert "test-secret" not in json.dumps(om_t)
+    assert "test-refresh-token" not in json.dumps(om_t)
+
     # Reset restores .env defaults
     rst = c.post("/api/connections/reset")
     assert rst.status_code == 200

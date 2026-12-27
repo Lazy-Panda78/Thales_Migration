@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import bulk, cdc, connections, cutover, migrations, schema, validation
+from app.api import benchmark, bulk, cdc, connections, cutover, migrations, schema, validation
 from app.config import get_settings
 from app.db import create_all
 
@@ -59,6 +59,7 @@ def create_app() -> FastAPI:
     app.include_router(cdc.router)
     app.include_router(validation.router)
     app.include_router(cutover.router)
+    app.include_router(benchmark.router)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -70,7 +71,10 @@ def create_app() -> FastAPI:
     @app.get("/", include_in_schema=False)
     def root():
         if (STATIC_DIR / "index.html").exists():
-            return FileResponse(STATIC_DIR / "index.html")
+            return FileResponse(
+                STATIC_DIR / "index.html",
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+            )
         return RedirectResponse("/docs")
 
     return app

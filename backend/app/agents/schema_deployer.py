@@ -17,6 +17,7 @@ class SchemaDeployerAgent:
         ddl_artifact: dict[str, Any],
         *,
         dry_run: bool = False,
+        defer_indexes: bool = False,
         timeout: int | None = None,
     ) -> dict[str, Any]:
         timeout = timeout or get_settings().spanner_ddl_timeout_seconds
@@ -25,6 +26,7 @@ class SchemaDeployerAgent:
 
         to_apply: list[dict[str, Any]] = []
         already_present: list[dict[str, Any]] = []
+        deferred_indexes: list[dict[str, Any]] = []
 
         for stmt in ddl_artifact.get("statements", []):
             kind = stmt["kind"]
@@ -33,6 +35,8 @@ class SchemaDeployerAgent:
                 already_present.append({"kind": kind, "name": name, "reason": "already exists in target"})
             elif kind == "index" and name.lower() in existing_indexes:
                 already_present.append({"kind": kind, "name": name, "reason": "already exists in target"})
+            elif kind == "index" and defer_indexes:
+                deferred_indexes.append({"kind": kind, "name": name, "reason": "deferred for fast bulk load"})
             else:
                 to_apply.append(stmt)
 
@@ -55,10 +59,13 @@ class SchemaDeployerAgent:
             "deployed_at": datetime.now(timezone.utc).isoformat(),
             "ddl_checksum": ddl_artifact.get("checksum"),
             "dry_run": dry_run,
+            "defer_indexes": defer_indexes,
             "applied_count": len(applied),
             "already_present_count": len(already_present),
+            "deferred_indexes_count": len(deferred_indexes),
             "applied": applied,
             "already_present": already_present,
+            "deferred_indexes": deferred_indexes,
             "planned": [{"kind": s["kind"], "name": s["name"]} for s in to_apply] if dry_run else [],
             "missing_tables": missing,
             "verified": len(missing) == 0 if not dry_run else True,

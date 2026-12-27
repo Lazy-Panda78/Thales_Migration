@@ -42,9 +42,11 @@ class Settings(BaseSettings):
     spanner_ddl_timeout_seconds: int = 1200
 
     # --- bulk migration -----------------------------------------------------------
-    bulk_batch_size: int = 1000
-    bulk_workers: int = 4
-    bulk_partitions_per_table: int = 4
+    bulk_batch_size: int = 2000          # rows per Cloud Spanner commit (auto-capped by 80k mutation limit)
+    bulk_fetch_size: int = 5000          # rows fetched per MySQL query (reduces source RTTs & checkpoint writes)
+    bulk_workers: int = 6
+    bulk_partitions_per_table: int = 8
+    bulk_prefetch_enabled: bool = True   # overlap MySQL chunk fetch with Spanner commit via bounded 1-chunk queue
     bulk_max_retries: int = 6
     bulk_retry_base_delay: float = 0.5
     bulk_max_rejects_per_table: int = 100
@@ -52,7 +54,8 @@ class Settings(BaseSettings):
     spanner_max_commit_bytes: int = 50 * 1024 * 1024
 
     # --- validation ---------------------------------------------------------------
-    validation_hash_chunk_size: int = 5000
+    validation_hash_chunk_size: int = 10000
+    validation_hash_workers: int = 6
     validation_sample_size: int = 50
     validation_float_rel_tolerance: float = 1e-9
     validation_max_age_minutes: int = 120

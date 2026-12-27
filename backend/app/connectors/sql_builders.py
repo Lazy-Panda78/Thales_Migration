@@ -133,12 +133,43 @@ def build_group_counts(table: str, column: str) -> str:
     return f"SELECT {c}, COUNT(*) FROM {quote(table)} GROUP BY {c}"
 
 
-def build_orphan_count(table: str, columns: list[str], ref_table: str, ref_columns: list[str]) -> str:
+def build_orphan_key_count(
+    table: str,
+    columns: list[str],
+    ref_table: str,
+    ref_columns: list[str],
+    *,
+    hash_join_hint: bool = False,
+) -> str:
+    """Fast distinct-key anti-join: returns 0 iff there are zero orphan rows (avoids 2.9M-row nested loops)."""
+    cols_csv = ", ".join(quote(col) for col in columns)
+    not_null = " AND ".join(f"{quote(col)} IS NOT NULL" for col in columns)
+    join = " AND ".join(f"p.{quote(rc)} = c.{quote(col)}" for col, rc in zip(columns, ref_columns))
+    null_check = f"p.{quote(ref_columns[0])} IS NULL"
+    hint = "@{JOIN_METHOD=HASH_JOIN}" if hash_join_hint else ""
+    return (
+        f"SELECT COUNT(*) FROM ("
+        f"SELECT DISTINCT {cols_csv} FROM {quote(table)} WHERE {not_null}"
+        f") AS c LEFT JOIN{hint} {quote(ref_table)} AS p ON {join} WHERE {null_check}"
+    )
+
+
+def build_orphan_count(
+    table: str,
+    columns: list[str],
+    ref_table: str,
+    ref_columns: list[str],
+    *,
+    hash_join_hint: bool = False,
+) -> str:
     not_null = " AND ".join(f"c.{quote(col)} IS NOT NULL" for col in columns)
     join = " AND ".join(f"p.{quote(rc)} = c.{quote(col)}" for col, rc in zip(columns, ref_columns))
+    null_check = f"p.{quote(ref_columns[0])} IS NULL"
+    hint = "@{JOIN_METHOD=HASH_JOIN}" if hash_join_hint else ""
     return (
-        f"SELECT COUNT(*) FROM {quote(table)} AS c WHERE {not_null} AND NOT EXISTS "
-        f"(SELECT 1 FROM {quote(ref_table)} AS p WHERE {join})"
+        f"SELECT COUNT(*) FROM {quote(table)} AS c "
+        f"LEFT JOIN{hint} {quote(ref_table)} AS p ON {join} "
+        f"WHERE {not_null} AND {null_check}"
     )
 
 

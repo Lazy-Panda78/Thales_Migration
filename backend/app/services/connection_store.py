@@ -125,6 +125,15 @@ def get_effective_target_config(
         base["credentials_info"] = parse_service_account_json(ov["credentials_json"])
     elif ov.get("credentials_info"):
         base["credentials_info"] = ov["credentials_info"]
+    elif ov.get("oauth_client_id") or ov.get("oauth_client_secret") or ov.get("oauth_refresh_token"):
+        existing_info = dict(base.get("credentials_info") or {})
+        base["credentials_info"] = {
+            "type": "authorized_user",
+            "client_id": (ov.get("oauth_client_id") or existing_info.get("client_id") or "").strip(),
+            "client_secret": (ov.get("oauth_client_secret") or existing_info.get("client_secret") or "").strip(),
+            "refresh_token": (ov.get("oauth_refresh_token") or existing_info.get("refresh_token") or "").strip(),
+            "quota_project_id": base["project"],
+        }
     if "emulator_host" in ov and ov["emulator_host"] is not None:
         base["emulator_host"] = ov["emulator_host"] or None
 
@@ -134,9 +143,20 @@ def get_effective_target_config(
         base["credentials_path"] = None
         base["credentials_info"] = None
         base["emulator_host"] = None
+    elif mode == "oauth_manual":
+        base["credentials_path"] = None
+        base["emulator_host"] = None
+        info = base.get("credentials_info") or {}
+        if not info.get("client_id") or not info.get("client_secret") or not info.get("refresh_token"):
+            raise ValueError(
+                "Manual OAuth needs Client ID, Client Secret, and Refresh Token. "
+                "Click 'Sign in with Google' to generate the Refresh Token automatically."
+            )
     elif mode == "service_account_json":
         base["credentials_path"] = None
         base["emulator_host"] = None
+        if not base.get("credentials_info"):
+            raise ValueError("Paste or upload a GCP Credentials JSON file first.")
     elif mode == "credentials_file":
         base["credentials_info"] = None
         base["emulator_host"] = None
@@ -207,11 +227,25 @@ def save_target_config(session: Session, payload: dict[str, Any], actor: str) ->
     existing = _load_slot("target", session=session) or {}
     cfg = get_effective_target_config(session=session)
     auth_mode = payload.get("auth_mode") or cfg["auth_mode"]
-    if auth_mode not in ("adc", "service_account_json", "credentials_file", "emulator"):
-        raise ValueError("auth_mode must be adc | service_account_json | credentials_file | emulator")
+    if auth_mode not in ("adc", "service_account_json", "oauth_manual", "credentials_file", "emulator"):
+        raise ValueError("auth_mode must be adc | oauth_manual | service_account_json | credentials_file | emulator")
 
     credentials_info = existing.get("credentials_info")
-    if payload.get("credentials_json"):
+    if auth_mode == "oauth_manual":
+        prev = dict(credentials_info or {})
+        cid = (payload.get("oauth_client_id") or prev.get("client_id") or "").strip()
+        csec = (payload.get("oauth_client_secret") or prev.get("client_secret") or "").strip()
+        rtok = (payload.get("oauth_refresh_token") or prev.get("refresh_token") or "").strip()
+        if not (cid and csec and rtok):
+            raise ValueError("Manual OAuth requires Client ID, Client Secret, and Refresh Token.")
+        credentials_info = {
+            "type": "authorized_user",
+            "client_id": cid,
+            "client_secret": csec,
+            "refresh_token": rtok,
+            "quota_project_id": (payload.get("project") or cfg["project"]).strip(),
+        }
+    elif payload.get("credentials_json"):
         credentials_info = parse_service_account_json(payload["credentials_json"])
         inferred_proj = credentials_info.get("project_id") or credentials_info.get("quota_project_id")
         if not payload.get("project") and inferred_proj:
@@ -227,7 +261,7 @@ def save_target_config(session: Session, payload: dict[str, Any], actor: str) ->
             if "credentials_path" in payload
             else cfg.get("credentials_path")
         ),
-        "credentials_info": credentials_info if auth_mode == "service_account_json" else None,
+        "credentials_info": credentials_info if auth_mode in ("service_account_json", "oauth_manual") else None,
         "emulator_host": (
             (payload.get("emulator_host") or "").strip() or None
             if "emulator_host" in payload
@@ -289,6 +323,9 @@ def get_safe_target_info(session: Session | None = None) -> dict[str, Any]:
         "auth_mode": c["auth_mode"],
         "credentials_path": c.get("credentials_path"),
         "has_credentials_json": bool(info),
+        "oauth_client_id": info.get("client_id") if info.get("type") == "authorized_user" else None,
+        "has_oauth_secret": bool(info.get("client_secret")),
+        "has_oauth_refresh_token": bool(info.get("refresh_token")),
         "service_account_email": info.get("client_email") or (f"OAuth ({info.get('type')})" if info.get("type") else None),
         "emulator_host": c.get("emulator_host"),
         "emulator": bool(c.get("emulator_host")),

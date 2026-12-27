@@ -43,6 +43,7 @@ class ApproveFindingsRequest(BaseModel):
 class DeploySchemaRequest(BaseModel):
     dry_run: bool = False
     auto_approve: bool = False
+    defer_indexes: bool = False  # Fast Bulk Mode: create tables first, build secondary indexes after bulk load
     sync: bool = True
 
 

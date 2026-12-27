@@ -20,6 +20,7 @@ router = APIRouter(prefix="/api/migrations/{migration_id}/bulk", tags=["bulk"])
 class BulkStartRequest(BaseModel):
     tables: list[str] | None = None
     batch_size: int | None = Field(default=None, ge=1, le=50000)
+    fetch_size: int | None = Field(default=None, ge=10, le=100000)
     workers: int | None = Field(default=None, ge=1, le=32)
     partitions_per_table: int | None = Field(default=None, ge=1, le=64)
     reset_checkpoints: bool = False

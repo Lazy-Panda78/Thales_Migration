@@ -275,7 +275,12 @@ def _dispatch(
             ddl_content = dict(ddl_art.content)
         target = make_target(mig_options)
         try:
-            res = SchemaDeployerAgent().deploy(target, ddl_content, dry_run=bool(params.get("dry_run", False)))
+            res = SchemaDeployerAgent().deploy(
+                target,
+                ddl_content,
+                dry_run=bool(params.get("dry_run", False)),
+                defer_indexes=bool(params.get("defer_indexes", False)),
+            )
         finally:
             target.close()
         with session_scope() as s:
@@ -283,7 +288,10 @@ def _dispatch(
             if not res["dry_run"] and res["verified"]:
                 mig = s.get(Migration, migration_id)
                 assert mig is not None
-                transition(s, mig, "TARGET_SCHEMA_READY", actor=actor, reason=f"applied={res['applied_count']}, existing={res['already_present_count']}")
+                reason = f"applied={res['applied_count']}, existing={res['already_present_count']}"
+                if res.get("deferred_indexes_count"):
+                    reason += f", deferred_indexes={res['deferred_indexes_count']}"
+                transition(s, mig, "TARGET_SCHEMA_READY", actor=actor, reason=reason)
         return {"deployment_version": art.version, **res}
 
     if job_type == "bulk_migration":
@@ -292,11 +300,14 @@ def _dispatch(
             if ddl_art is None:
                 raise ValueError("DDL artifact required before starting bulk migration.")
             ddl_content = dict(ddl_art.content)
+            dep_art = latest_artifact(s, migration_id, "schema_deployment")
+            has_deferred_indexes = bool(dep_art and (dep_art.content or {}).get("deferred_indexes_count", 0) > 0)
             mig = s.get(Migration, migration_id)
             assert mig is not None
             transition(s, mig, "BULK_MIGRATION_RUNNING", actor=actor, reason="bulk migration started")
 
         target = make_target(mig_options)
+        deferred_applied = 0
         try:
             res = BulkMigrationAgent().run(
                 migration_id,
@@ -306,11 +317,33 @@ def _dispatch(
                 job_id=job_id,
                 tables_filter=params.get("tables"),
                 batch_size=params.get("batch_size"),
+                fetch_size=params.get("fetch_size"),
                 workers=params.get("workers"),
                 partitions_per_table=params.get("partitions_per_table"),
                 reset_checkpoints=bool(params.get("reset_checkpoints", False)),
                 should_stop=lambda: _is_stop_requested(job_id),
             )
+            # Two-phase Fast Bulk Mode: automatically build deferred secondary indexes now that rows are loaded
+            if not res.get("paused") and has_deferred_indexes:
+                log_event(
+                    migration_id,
+                    "INFO",
+                    "schema_deployer",
+                    "Bulk load finished — automatically deploying deferred secondary indexes on Cloud Spanner...",
+                    job_id=job_id,
+                )
+                idx_dep = SchemaDeployerAgent().deploy(target, ddl_content, dry_run=False, defer_indexes=False)
+                deferred_applied = idx_dep["applied_count"]
+                res["deferred_indexes_applied"] = deferred_applied
+                with session_scope() as s:
+                    save_artifact(s, migration_id, "schema_deployment", idx_dep, status="final", job_id=job_id)
+                log_event(
+                    migration_id,
+                    "INFO",
+                    "schema_deployer",
+                    f"Deployed {deferred_applied} deferred secondary index(es) cleanly.",
+                    job_id=job_id,
+                )
         finally:
             target.close()
 
@@ -379,10 +412,12 @@ def _dispatch(
                 ddl_content,
                 src,
                 tgt,
+                source_options=mig_options,
                 checks=params.get("checks"),
                 tables_filter=params.get("tables"),
                 sample_size=params.get("sample_size"),
                 hash_chunk_size=params.get("hash_chunk_size"),
+                hash_workers=params.get("hash_workers"),
                 job_id=job_id,
             )
         finally:

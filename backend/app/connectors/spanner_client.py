@@ -228,7 +228,21 @@ class SpannerTarget:
         return {r[0]: int(r[1]) for r in self.execute(sb.build_group_counts(table, column))}
 
     def orphan_count(self, table: str, columns: list[str], ref_table: str, ref_columns: list[str]) -> int:
-        return int(self.scalar(sb.build_orphan_count(table, columns, ref_table, ref_columns)) or 0)
+        use_hint = not bool(self.emulator_host)
+        distinct_orphans = int(
+            self.scalar(
+                sb.build_orphan_key_count(table, columns, ref_table, ref_columns, hash_join_hint=use_hint)
+            )
+            or 0
+        )
+        if distinct_orphans == 0:
+            return 0
+        return int(
+            self.scalar(
+                sb.build_orphan_count(table, columns, ref_table, ref_columns, hash_join_hint=use_hint)
+            )
+            or 0
+        )
 
 
 def ensure_emulator_database(project: str, instance_id: str, database_id: str) -> dict[str, Any]:

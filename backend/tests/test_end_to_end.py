@@ -166,3 +166,127 @@ def test_worker_claim_and_stale_reclaim(env):
         assert reclaim_stale_jobs(s) == 1
         j_after = s.get(Job, jid)
         assert j_after is not None and j_after.status == "queued"
+
+
+def test_fast_bulk_mode_deferred_indexes_prefetch_and_mutation_cap(env):
+    from app.agents.bulk_loader import compute_safe_commit_batch
+
+    # 20-col table with 5 live indexes: 20 + 1 + 15 = 36 mut/row -> 85% of 80k = 68k -> max 1,888 rows
+    assert compute_safe_commit_batch(5000, num_columns=20, live_index_count=5) == 1888
+    # Same table with deferred indexes (0 live indexes): 20 + 1 = 21 mut/row -> max 3,238 rows
+    assert compute_safe_commit_batch(5000, num_columns=20, live_index_count=0) == 3238
+
+    c = env["client"]
+    tgt = env["target"]
+    mid = c.post("/api/migrations", json={"name": "fast-bulk-defer-test"}).json()["id"]
+    assert c.post(f"/api/migrations/{mid}/discover-schema", json={"sync": True}).status_code == 200
+    assert c.post(f"/api/migrations/{mid}/generate-ddl", json={"sync": True}).status_code == 200
+    assert c.post(f"/api/migrations/{mid}/ddl/approve").status_code == 200
+
+    # Phase 1: Deploy tables ONLY (defer secondary indexes for fast bulk load)
+    dep = c.post(f"/api/migrations/{mid}/deploy-schema", json={"sync": True, "defer_indexes": True}).json()["result"]
+    assert dep["verified"] is True
+    assert dep["applied_count"] == 4
+    assert dep["deferred_indexes_count"] == 4
+    assert len(tgt.list_indexes()) == 0
+
+    # Phase 2: Bulk load with pipelined prefetch (fetch_size=25, commit batch=10) -> auto-creates deferred indexes
+    bulk = c.post(
+        f"/api/migrations/{mid}/bulk/start",
+        json={"sync": True, "batch_size": 10, "fetch_size": 25, "workers": 4, "partitions_per_table": 4},
+    ).json()["result"]
+    assert bulk["paused"] is False
+    assert bulk["rows_copied_this_run"] == 89
+    assert bulk["deferred_indexes_applied"] == 4
+    assert len(tgt.list_indexes()) == 4
+
+    # Phase 3: Full 6-level validation (including schema + index parity) passes 100%
+    val = c.post(f"/api/migrations/{mid}/validation/run", json={"sync": True}).json()["result"]
+    assert val["passed"] is True
+    assert val["total_discrepancies"] == 0
+    vstat = c.get(f"/api/migrations/{mid}/validation/status").json()
+    assert vstat["status"] == "completed"
+    assert vstat["progress"]["percent_complete"] == 100.0
+    assert vstat["progress"]["tables_completed"] == 4
+
+
+def test_parallel_partitioned_hash_validation_catches_all_discrepancies(env):
+    from datetime import datetime
+    from decimal import Decimal
+
+    c = env["client"]
+    src = env["source"]
+    tgt = env["target"]
+
+    # Seed 300 orders so parallel hash partitioning (chunk_size=100, workers=4 -> 300 >= 200) activates
+    src.tables_data["orders"] = [
+        {
+            "order_id": i,
+            "customer_id": ((i - 1) % 25) + 1,
+            "product_id": 10 if i % 2 == 0 else 20,
+            "quantity": (i % 5) + 1,
+            "total_amount": Decimal("1499.50") * ((i % 5) + 1),
+            "status": ["pending", "paid", "shipped", "cancelled"][i % 4],
+            "ordered_at": datetime(2026, 2, (i % 28) + 1, 12, 0, 0),
+        }
+        for i in range(1, 301)
+    ]
+
+    mid = c.post("/api/migrations", json={"name": "parallel-hash-val-test"}).json()["id"]
+    assert c.post(f"/api/migrations/{mid}/discover-schema", json={"sync": True}).status_code == 200
+    assert c.post(f"/api/migrations/{mid}/generate-ddl", json={"sync": True}).status_code == 200
+    assert c.post(f"/api/migrations/{mid}/ddl/approve").status_code == 200
+    assert c.post(f"/api/migrations/{mid}/deploy-schema", json={"sync": True}).status_code == 200
+    assert c.post(f"/api/migrations/{mid}/bulk/start", json={"sync": True, "batch_size": 50}).status_code == 200
+
+    # 1. Clean pass across 4 parallel partitions
+    res = c.post(
+        f"/api/migrations/{mid}/validation/run",
+        json={"sync": True, "tables": ["orders"], "hash_chunk_size": 100, "hash_workers": 4},
+    ).json()["result"]
+    assert res["passed"] is True
+    rep = c.get(f"/api/migrations/{mid}/validation/latest").json()["report"]
+    h = rep["tables"][0]["checks"]["hashes"]
+    assert h["passed"] is True
+    assert h["partitions_used"] == 4
+    assert h["rows_hashed"] == 300
+    assert h["source_checksum"] == h["target_checksum"]
+    assert h["xor_match"] is True and h["sum64_match"] is True
+
+    # 2. Corrupt a single value in a middle partition -> exact row & column pinpointed
+    orig_amount = tgt.tables["orders"][(150,)]["total_amount"]
+    tgt.tables["orders"][(150,)]["total_amount"] = Decimal("999999.99")
+    res_bad = c.post(
+        f"/api/migrations/{mid}/validation/run",
+        json={"sync": True, "tables": ["orders"], "checks": ["hashes"], "hash_chunk_size": 100, "hash_workers": 4},
+    ).json()["result"]
+    assert res_bad["passed"] is False
+    rep_bad = c.get(f"/api/migrations/{mid}/validation/latest").json()["report"]
+    h_bad = rep_bad["tables"][0]["checks"]["hashes"]
+    assert h_bad["partitions_used"] == 4
+    assert h_bad["discrepancy_count"] == 1
+    assert h_bad["discrepancies"][0]["type"] == "value_mismatch"
+    assert h_bad["discrepancies"][0]["pk"] == ["150"]
+    assert h_bad["discrepancies"][0]["columns"] == ["total_amount"]
+    assert h_bad["source_checksum"] != h_bad["target_checksum"]
+
+    # 3. Restore row 150, then inject rogue extra rows below min_pk (0) & above max_pk (999) + delete row 225
+    tgt.tables["orders"][(150,)]["total_amount"] = orig_amount
+    sample_row = dict(tgt.tables["orders"][(1,)])
+    tgt.tables["orders"][(0,)] = {**sample_row, "order_id": 0}
+    tgt.tables["orders"][(999,)] = {**sample_row, "order_id": 999}
+    del tgt.tables["orders"][(225,)]
+
+    res_gaps = c.post(
+        f"/api/migrations/{mid}/validation/run",
+        json={"sync": True, "tables": ["orders"], "checks": ["hashes"], "hash_chunk_size": 100, "hash_workers": 4},
+    ).json()["result"]
+    assert res_gaps["passed"] is False
+    rep_gaps = c.get(f"/api/migrations/{mid}/validation/latest").json()["report"]
+    h_gaps = rep_gaps["tables"][0]["checks"]["hashes"]
+    assert h_gaps["discrepancy_count"] == 3
+    found = {(d["type"], tuple(str(x) for x in d["pk"])) for d in h_gaps["discrepancies"]}
+    assert ("extra_in_target", ("0",)) in found
+    assert ("extra_in_target", ("999",)) in found
+    assert ("missing_in_target", ("225",)) in found
+    assert h_gaps["source_checksum"] != h_gaps["target_checksum"]

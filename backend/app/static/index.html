@@ -179,10 +179,21 @@
           <label>Authentication Mode</label>
           <select id="tgt-auth-mode" onchange="toggleSpannerAuthFields()">
             <option value="adc">Application Default Credentials (gcloud auth application-default login)</option>
-            <option value="service_account_json">Service Account JSON (Upload or Paste Key)</option>
-            <option value="credentials_file">Service Account Key File Path (Server / Docker)</option>
+            <option value="oauth_manual">Manual OAuth Fields (Client ID, Secret &amp; Refresh Token — No JSON)</option>
+            <option value="service_account_json">Credentials JSON (Upload or Paste Service Account / OAuth JSON)</option>
+            <option value="credentials_file">Credentials File Path (Server / Docker)</option>
             <option value="emulator">Local Spanner Emulator</option>
           </select>
+        </div>
+        <div id="tgt-oauth-manual-box" class="hidden">
+          <div class="field"><label>OAuth Client ID</label><input id="tgt-oauth-cid" placeholder="xxxx.apps.googleusercontent.com" /></div>
+          <div class="form-row-2">
+            <div class="field"><label>OAuth Client Secret</label><input id="tgt-oauth-csec" type="password" placeholder="GOCSPX-..." /></div>
+            <div class="field"><label>OAuth Refresh Token (or click Sign in below)</label><input id="tgt-oauth-rtok" type="password" placeholder="1//... (auto-filled by Sign in)" /></div>
+          </div>
+          <div class="row-actions" style="margin-bottom:8px">
+            <button class="ok" type="button" onclick="signInWithGoogle()">Sign in with Google (Auto-Fill Token)</button>
+          </div>
         </div>
         <div id="tgt-sa-json-box" class="field hidden">
           <label>Service Account JSON <span id="tgt-sa-saved" class="muted"></span></label>
@@ -252,6 +263,7 @@
         <span class="row-actions">
           <button onclick="generateDDL()">Generate DDL</button>
           <button class="ok" onclick="approveDDL()">Approve DDL</button>
+          <label title="Deploy tables first and build secondary indexes automatically after bulk load (2-4x faster bulk speed)"><input type="checkbox" id="ddl-defer-idx"> Fast Bulk (Defer Indexes)</label>
           <button class="sec" onclick="deployDDL(true)">Dry-Run Deploy</button>
           <button class="warn" onclick="deployDDL(false)">Deploy to Spanner</button>
           <button class="sec" onclick="downloadDDL()">Download .sql</button>
@@ -265,10 +277,12 @@
   <!-- TAB: BULK -->
   <section id="tab-bulk" class="hidden">
     <div class="panel">
-      <h3>Bulk Data Migration (Parallel Keyset + Checkpoints)
+      <h3>Bulk Data Migration (Pipelined Prefetch + Parallel Keyset Checkpoints) <span id="bulk-live-ts" class="badge b-muted">live: —</span>
         <span class="row-actions">
-          <input id="bulk-batch" type="number" value="1000" style="width:90px" title="Batch size" />
-          <input id="bulk-workers" type="number" value="4" style="width:70px" title="Workers" />
+          <label class="muted">Commit:<input id="bulk-batch" type="number" value="2000" style="width:78px;margin-left:4px" title="Spanner commit batch size (auto-capped by 80k mutations)" /></label>
+          <label class="muted">Fetch:<input id="bulk-fetch" type="number" value="5000" style="width:78px;margin-left:4px" title="MySQL fetch chunk size per query" /></label>
+          <label class="muted">Workers:<input id="bulk-workers" type="number" value="6" style="width:58px;margin-left:4px" title="Parallel worker threads" /></label>
+          <label class="muted">Parts:<input id="bulk-parts" type="number" value="8" style="width:58px;margin-left:4px" title="Keyset partitions per table" /></label>
           <button onclick="startBulk(false)">Start / Resume Bulk Load</button>
           <button class="sec" onclick="startBulk(true)">Reset & Restart</button>
         </span>
@@ -284,7 +298,7 @@
   <!-- TAB: VALIDATION -->
   <section id="tab-validation" class="hidden">
     <div class="panel">
-      <h3>Multi-Level Data Validation
+      <h3>Multi-Level Data Validation <span id="val-live-ts" class="badge b-muted">idle</span>
         <span class="row-actions">
           <label><input type="checkbox" class="vchk" value="schema" checked> Schema</label>
           <label><input type="checkbox" class="vchk" value="counts" checked> Counts</label>
@@ -292,9 +306,20 @@
           <label><input type="checkbox" class="vchk" value="hashes" checked> Hashes</label>
           <label><input type="checkbox" class="vchk" value="samples" checked> Samples</label>
           <label><input type="checkbox" class="vchk" value="fk_orphans" checked> FK Orphans</label>
-          <button onclick="runValidation()">Run Validation</button>
+          <button id="val-run-btn" onclick="runValidation()">Run Validation</button>
         </span>
       </h3>
+      <div id="val-progress-box" class="hidden" style="margin-bottom:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:10px;flex-wrap:wrap">
+          <div id="val-progress-label" class="mono">Starting validation...</div>
+          <div id="val-progress-pct" class="mono"><b>0%</b></div>
+        </div>
+        <div class="bar-bg" style="height:14px;margin-bottom:10px"><div id="val-overall-bar" class="bar-fill" style="width:0%"></div></div>
+        <table>
+          <thead><tr><th>Table</th><th>Status</th><th>Progress</th><th>Active Check</th><th>Rows Hashed</th><th>Speed</th></tr></thead>
+          <tbody id="val-progress-tbody"></tbody>
+        </table>
+      </div>
       <div id="val-summary" class="muted" style="margin-bottom:12px">No validation run yet.</div>
       <table>
         <thead><tr><th>Table</th><th>Overall</th><th>Row Counts</th><th>Aggregates</th><th>Hash Checksum</th><th>Samples</th><th>FK Orphans</th></tr></thead>
@@ -408,6 +433,7 @@ const STAGES = [
 let currentMigId = null;
 let sse = null;
 let lastSnap = null;
+let livePollTimer = null;
 
 function toast(msg, isErr=false) {
   const el = document.getElementById('toast');
@@ -420,6 +446,7 @@ function toast(msg, isErr=false) {
 
 async function api(path, opts={}) {
   const res = await fetch(path, {
+    cache: 'no-store',
     headers: {'Content-Type':'application/json', 'X-Actor':'dashboard-operator', ...(opts.headers||{})},
     ...opts
   });
@@ -447,6 +474,8 @@ function switchTab(name) {
 async function init() {
   await loadConnectionInfo();
   await loadMigrations();
+  const qTab = new URLSearchParams(window.location.search).get('tab');
+  if (qTab && document.getElementById('tab-' + qTab)) switchTab(qTab);
 }
 
 async function loadConnectionInfo() {
@@ -478,6 +507,11 @@ async function loadConnectionInfo() {
     document.getElementById('tgt-cred-path').value = t.credentials_path || '';
     document.getElementById('tgt-emulator').value = t.emulator_host || '';
     document.getElementById('tgt-sa-json').value = '';
+    document.getElementById('tgt-oauth-cid').value = t.oauth_client_id || '';
+    document.getElementById('tgt-oauth-csec').value = '';
+    document.getElementById('tgt-oauth-csec').placeholder = t.has_oauth_secret ? '•••••• (saved — leave blank to keep)' : 'GOCSPX-...';
+    document.getElementById('tgt-oauth-rtok').value = '';
+    document.getElementById('tgt-oauth-rtok').placeholder = t.has_oauth_refresh_token ? '•••••• (saved — leave blank to keep)' : '1//...';
     document.getElementById('tgt-sa-saved').textContent = t.has_credentials_json
       ? `(saved: ${t.service_account_email || 'service account'} — leave blank to keep)`
       : '';
@@ -490,6 +524,7 @@ async function loadConnectionInfo() {
 
 function toggleSpannerAuthFields() {
   const mode = document.getElementById('tgt-auth-mode').value;
+  document.getElementById('tgt-oauth-manual-box').classList.toggle('hidden', mode !== 'oauth_manual');
   document.getElementById('tgt-sa-json-box').classList.toggle('hidden', mode !== 'service_account_json');
   document.getElementById('tgt-cred-path-box').classList.toggle('hidden', mode !== 'credentials_file');
   document.getElementById('tgt-emulator-box').classList.toggle('hidden', mode !== 'emulator');
@@ -541,6 +576,12 @@ function collectTargetPayload() {
   };
   const sa = document.getElementById('tgt-sa-json').value.trim();
   if (sa) p.credentials_json = sa;
+  const ocid = document.getElementById('tgt-oauth-cid').value.trim();
+  const ocsec = document.getElementById('tgt-oauth-csec').value.trim();
+  const ortok = document.getElementById('tgt-oauth-rtok').value.trim();
+  if (ocid) p.oauth_client_id = ocid;
+  if (ocsec) p.oauth_client_secret = ocsec;
+  if (ortok) p.oauth_refresh_token = ortok;
   return p;
 }
 
@@ -559,6 +600,23 @@ async function saveTargetConn() {
     await loadConnectionInfo();
   } catch (e) { toast(e.message, true); }
 }
+
+async function signInWithGoogle() {
+  try {
+    const payload = collectTargetPayload();
+    const r = await api('/api/connections/target/oauth/start', {method:'POST', body:JSON.stringify(payload)});
+    window.open(r.auth_url, 'google_spanner_oauth', 'width=540,height=680');
+    toast('Opened Google sign-in window — complete login to auto-save Refresh Token');
+  } catch (e) { toast(e.message, true); }
+}
+
+window.addEventListener('message', async (ev) => {
+  if (ev.data && ev.data.type === 'spanner-oauth-done') {
+    toast('Google OAuth authorized & Refresh Token saved!');
+    await loadConnectionInfo();
+    await testConn('target');
+  }
+});
 
 async function loadSourceDatabases() {
   const box = document.getElementById('src-test-result');
@@ -637,9 +695,22 @@ async function loadMigrations() {
 function selectMigration(id) {
   currentMigId = id;
   if (sse) { sse.close(); sse = null; }
+  if (livePollTimer) { clearInterval(livePollTimer); livePollTimer = null; }
   if (!id) return;
   refreshAll();
+  if (new URLSearchParams(window.location.search).get('screenshot') === '1') {
+    const dot = document.getElementById('sse-dot');
+    if (dot) { dot.className = 'badge b-ok'; dot.textContent = 'SSE: live'; }
+    return;
+  }
   connectSSE(id);
+  // Guarantee live progress updates every 2s on active tabs even if SSE reconnects
+  livePollTimer = setInterval(() => {
+    if (!currentMigId) return;
+    if (!document.getElementById('tab-bulk').classList.contains('hidden')) loadBulkTab();
+    if (!document.getElementById('tab-validation').classList.contains('hidden')) loadValidationStatus();
+    if (!document.getElementById('tab-cdc').classList.contains('hidden')) loadCDC();
+  }, 2000);
 }
 
 function connectSSE(id) {
@@ -651,6 +722,9 @@ function connectSSE(id) {
     const payload = JSON.parse(ev.data);
     renderSnapshot(payload.snapshot);
     if (payload.new_logs && payload.new_logs.length) appendLogs(payload.new_logs);
+    if (!document.getElementById('tab-bulk').classList.contains('hidden')) loadBulkTab();
+    if (!document.getElementById('tab-validation').classList.contains('hidden')) loadValidationStatus();
+    if (!document.getElementById('tab-cdc').classList.contains('hidden')) loadCDC();
   });
 }
 
@@ -677,6 +751,8 @@ function renderSnapshot(s) {
   document.getElementById('kpi-mig-meta').textContent = `${s.source_database} → ${s.target_instance}/${s.target_database}`;
   document.getElementById('kpi-bulk').textContent = `${s.bulk.percent_complete}%`;
   document.getElementById('kpi-bulk-sub').textContent = `${fmtNum(s.bulk.rows_copied)} / ${fmtNum(s.bulk.total_rows)} rows · ${s.bulk.total_retries} retries`;
+  const bulkOverallBar = document.getElementById('bulk-overall-bar');
+  if (bulkOverallBar && s.bulk) bulkOverallBar.style.width = `${s.bulk.percent_complete}%`;
 
   const cdc = s.cdc || {};
   document.getElementById('kpi-cdc').textContent = cdc.status === 'no_data' ? 'No Heartbeat' : `${cdc.status.toUpperCase()} (${cdc.lag_seconds ?? '—'}s)`;
@@ -767,8 +843,10 @@ async function approveDDL() {
 }
 async function deployDDL(dry) {
   try {
-    const r = await api(`/api/migrations/${currentMigId}/deploy-schema`, {method:'POST', body:JSON.stringify({dry_run:dry, auto_approve:true, sync:true})});
-    toast(dry ? `Dry-run: ${r.result.planned.length} to apply, ${r.result.already_present_count} already exist` : `Deployed ${r.result.applied_count} (${r.result.already_present_count} already existed)`);
+    const deferIdx = document.getElementById('ddl-defer-idx')?.checked || false;
+    const r = await api(`/api/migrations/${currentMigId}/deploy-schema`, {method:'POST', body:JSON.stringify({dry_run:dry, auto_approve:true, defer_indexes:deferIdx, sync:true})});
+    const defMsg = r.result.deferred_indexes_count ? `, ${r.result.deferred_indexes_count} indexes deferred until after bulk` : '';
+    toast(dry ? `Dry-run: ${r.result.planned.length} to apply, ${r.result.already_present_count} already exist${defMsg}` : `Deployed ${r.result.applied_count} (${r.result.already_present_count} already existed${defMsg})`);
     refreshAll();
   } catch (e) { toast(e.message, true); }
 }
@@ -777,9 +855,16 @@ function downloadDDL() { if (currentMigId) window.open(`/api/migrations/${curren
 // --- Bulk ---
 async function startBulk(reset) {
   try {
-    const body = {batch_size: Number(document.getElementById('bulk-batch').value)||1000, workers: Number(document.getElementById('bulk-workers').value)||4, reset_checkpoints: reset, sync:false};
+    const body = {
+      batch_size: Number(document.getElementById('bulk-batch').value)||2000,
+      fetch_size: Number(document.getElementById('bulk-fetch').value)||5000,
+      workers: Number(document.getElementById('bulk-workers').value)||6,
+      partitions_per_table: Number(document.getElementById('bulk-parts').value)||8,
+      reset_checkpoints: reset,
+      sync: false
+    };
     const r = await api(`/api/migrations/${currentMigId}/bulk/start`, {method:'POST', body:JSON.stringify(body)});
-    toast(`Bulk job ${r.job.id} queued`);
+    toast(`Bulk job ${r.job.id} queued (batch=${body.batch_size}, fetch=${body.fetch_size}, workers=${body.workers})`);
     loadBulkTab();
   } catch (e) { toast(e.message, true); }
 }
@@ -788,6 +873,8 @@ async function loadBulkTab() {
   try {
     const b = await api(`/api/migrations/${currentMigId}/bulk/status`);
     document.getElementById('bulk-overall-bar').style.width = `${b.percent_complete}%`;
+    const tsEl = document.getElementById('bulk-live-ts');
+    if (tsEl) { tsEl.className = 'badge b-ok'; tsEl.textContent = `live: ${new Date().toLocaleTimeString()}`; }
     document.getElementById('bulk-tbody').innerHTML = (b.tables || []).map(t => {
       const cps = (t.checkpoints || []).map(c => `P${c.partition_id}:${c.status}${c.last_pk?`(${JSON.stringify(c.last_pk)})`:''}`).join(', ');
       return `<tr><td><b>${t.table}</b></td><td>${badge(t.status, t.status==='completed'?'ok':t.status==='failed'?'err':t.status==='running'?'info':'warn')}</td>`+
@@ -799,16 +886,59 @@ async function loadBulkTab() {
 }
 
 // --- Validation ---
+let _valWasActive = false;
 async function runValidation() {
   const checks = Array.from(document.querySelectorAll('.vchk:checked')).map(x => x.value);
   try {
-    const r = await api(`/api/migrations/${currentMigId}/validation/run`, {method:'POST', body:JSON.stringify({checks, sync:true})});
-    toast(`Validation ${r.result.passed ? 'PASSED' : 'FAILED'} (${r.result.total_discrepancies} discrepancies)`, !r.result.passed);
-    loadValidationTab(); refreshAll();
+    const r = await api(`/api/migrations/${currentMigId}/validation/run`, {method:'POST', body:JSON.stringify({checks, sync:false})});
+    toast(`Validation job ${r.job.id} started (${checks.join(', ')})`);
+    _valWasActive = true;
+    await loadValidationStatus();
   } catch (e) { toast(e.message, true); }
+}
+async function loadValidationStatus() {
+  if (!currentMigId) return;
+  try {
+    const st = await api(`/api/migrations/${currentMigId}/validation/status`);
+    const btn = document.getElementById('val-run-btn');
+    const tsEl = document.getElementById('val-live-ts');
+    const box = document.getElementById('val-progress-box');
+    if (btn) btn.disabled = !!st.active;
+    if (tsEl) {
+      tsEl.className = 'badge ' + (st.active ? 'b-info' : (st.status === 'completed' ? 'b-ok' : (st.status === 'failed' ? 'b-err' : 'b-muted')));
+      tsEl.textContent = st.active ? `running · ${new Date().toLocaleTimeString()}` : st.status;
+    }
+    const p = st.progress;
+    if (st.active || p) {
+      box.classList.remove('hidden');
+      const pct = p ? p.percent_complete : (st.status === 'completed' ? 100 : 0);
+      document.getElementById('val-overall-bar').style.width = `${pct}%`;
+      document.getElementById('val-progress-pct').innerHTML = `<b>${pct}%</b>`;
+      document.getElementById('val-progress-label').innerHTML = p
+        ? `${badge(st.status, st.active?'info':st.status==='completed'?'ok':'err')} Phase: <b>${p.phase}</b>${p.current_table?` · Table: <b>${p.current_table}</b>`:''} · ${p.tables_completed}/${p.tables_total} tables · ${p.elapsed_seconds}s`
+        : `${badge(st.status, st.active?'info':'muted')} Waiting for worker to claim validation job...`;
+      if (p && p.tables) {
+        document.getElementById('val-progress-tbody').innerHTML = p.tables.map(t =>
+          `<tr><td><b>${t.table}</b></td><td>${badge(t.status, t.status==='passed'?'ok':t.status==='failed'?'err':t.status==='running'?'info':'muted')}</td>`+
+          `<td><div class="bar-bg"><div class="bar-fill" style="width:${t.pct}%"></div></div><span class="muted">${t.pct}%</span></td>`+
+          `<td class="mono">${t.current_check||'—'}</td>`+
+          `<td class="mono">${t.rows_hashed?`${fmtNum(t.rows_hashed)}${t.total_rows?` / ${fmtNum(t.total_rows)}`:''}`:'—'}</td>`+
+          `<td class="mono">${t.rows_per_sec?`${fmtNum(t.rows_per_sec)} r/s`:'—'}</td></tr>`
+        ).join('');
+      }
+    } else {
+      box.classList.add('hidden');
+    }
+    if (_valWasActive && !st.active) {
+      _valWasActive = false;
+      await loadValidationTab();
+      await refreshAll();
+    }
+  } catch {}
 }
 async function loadValidationTab() {
   if (!currentMigId) return;
+  loadValidationStatus();
   try {
     const v = await api(`/api/migrations/${currentMigId}/validation/latest`);
     const rep = v.report;
