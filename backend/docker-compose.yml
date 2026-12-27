@@ -1,0 +1,116 @@
+# Thales MySQL -> Google Cloud Spanner Migration Control Plane
+#
+# Modes:
+#   1) Google Cloud SQL for PostgreSQL (direct IP in .env):
+#        docker compose up --build
+#   2) Google Cloud SQL via Auth Proxy:
+#        docker compose --profile cloudsql up --build
+#   3) Local PostgreSQL container (offline dev):
+#        docker compose --profile local-db up --build
+#   4) Full self-contained demo (Local Postgres + Seeded MySQL 8 + Spanner Emulator):
+#        docker compose --profile local-db --profile demo up --build
+
+x-app-common: &app-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file:
+    - path: .env
+      required: false
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    - ./secrets:/secrets:ro
+  restart: unless-stopped
+
+services:
+  api:
+    <<: *app-common
+    container_name: thales-migration-api
+    ports:
+      - "8000:8000"
+    environment:
+      EXECUTION_MODE: ${EXECUTION_MODE:-worker}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    <<: *app-common
+    command: ["python", "-m", "app.worker"]
+    environment:
+      EXECUTION_MODE: worker
+    healthcheck:
+      disable: true
+
+  # Optional: Google Cloud SQL Auth Proxy (use when connecting to Cloud SQL for PostgreSQL without public IP allowlisting)
+  cloud-sql-proxy:
+    image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.14.1
+    profiles: ["cloudsql"]
+    command:
+      - "--address=0.0.0.0"
+      - "--port=5432"
+      - "--credentials-file=/secrets/gcp-key.json"
+      - "${CLOUD_SQL_CONNECTION_NAME}"
+    volumes:
+      - ./secrets:/secrets:ro
+    restart: unless-stopped
+
+  # Optional: Local PostgreSQL 16 state store for offline development & testing
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["local-db"]
+    container_name: thales-state-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-migration}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-migration}
+      POSTGRES_DB: ${POSTGRES_DB:-migration_state}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_state_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-migration} -d ${POSTGRES_DB:-migration_state}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Optional: Demo MySQL 8.0 with row-based binlog enabled + 4 seeded tables (features, customers, products, orders)
+  mysql-demo:
+    image: mysql:8.0
+    profiles: ["demo"]
+    container_name: thales-mysql-demo
+    command:
+      - "--server-id=1"
+      - "--log-bin=mysql-bin"
+      - "--binlog-format=ROW"
+      - "--binlog-row-image=FULL"
+      - "--gtid-mode=ON"
+      - "--enforce-gtid-consistency=ON"
+      - "--binlog-expire-logs-seconds=604800"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-changeme}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-thales}
+    ports:
+      - "3307:3306"
+    volumes:
+      - ./seed/mysql_demo.sql:/docker-entrypoint-initdb.d/01_seed.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_PASSWORD:-changeme}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  # Optional: Local Google Cloud Spanner Emulator for zero-cost testing & offline demos
+  spanner-emulator:
+    image: gcr.io/cloud-spanner-emulator/emulator:latest
+    profiles: ["demo", "emulator"]
+    container_name: thales-spanner-emulator
+    ports:
+      - "9010:9010"
+      - "9020:9020"
+
+volumes:
+  pg_state_data:

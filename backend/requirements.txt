@@ -1,0 +1,12 @@
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30
+pydantic>=2.7,<3
+pydantic-settings>=2.3
+SQLAlchemy>=2.0.30,<2.1
+psycopg[binary]>=3.1.19
+PyMySQL>=1.1.1
+mysql-replication>=1.0.0
+cryptography>=42  # PyMySQL caching_sha2_password / TLS
+google-cloud-spanner>=3.46
+PyYAML>=6.0
+sqlglot>=25.0,<27

@@ -1,0 +1,542 @@
+"""Bulk Migration Agent: FK-ordered, keyset-paginated, parallel, checkpointed, idempotent loader."""
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from sqlalchemy import select
+
+from app.agents.values import ConversionError, from_jsonable, jsonable, make_converter
+from app.config import get_settings
+from app.connectors.base import SourceAdapter, TargetAdapter
+from app.connectors.errors import retry_call
+from app.connectors.factory import make_source
+from app.db import session_scope
+from app.models import BulkCheckpoint, BulkTableProgress, utcnow
+from app.services.events import log_event, record_metric
+
+INT_PK_BASES = {"INT64"}
+STRING_PK_BASES = {"STRING"}
+
+
+class BulkPausedError(Exception):
+    """Raised internally when a pause/stop is requested cleanly at a batch boundary."""
+
+
+def _approx_row_bytes(row: list[Any]) -> int:
+    total = 0
+    for v in row:
+        if v is None:
+            total += 4
+        elif isinstance(v, (bytes, bytearray)):
+            total += len(v)
+        elif isinstance(v, str):
+            total += len(v.encode("utf-8", errors="ignore"))
+        else:
+            total += 16
+    return total
+
+
+def _build_partitions(lo: int, hi: int, n_parts: int) -> list[tuple[int, int]]:
+    span = hi - lo + 1
+    if n_parts <= 1 or span <= n_parts:
+        return [(lo, hi)]
+    step = (span + n_parts - 1) // n_parts
+    parts: list[tuple[int, int]] = []
+    cur = lo
+    while cur <= hi:
+        end = min(hi, cur + step - 1)
+        parts.append((cur, end))
+        cur = end + 1
+    return parts
+
+
+class BulkMigrationAgent:
+    """Transfers historical rows from SourceAdapter -> TargetAdapter with checkpoints and metrics."""
+
+    def run(
+        self,
+        migration_id: str,
+        ddl_artifact: dict[str, Any],
+        target: TargetAdapter,
+        *,
+        source_options: dict[str, Any] | None = None,
+        job_id: str | None = None,
+        tables_filter: list[str] | None = None,
+        batch_size: int | None = None,
+        workers: int | None = None,
+        partitions_per_table: int | None = None,
+        reset_checkpoints: bool = False,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        cfg = get_settings()
+        batch_size = batch_size or cfg.bulk_batch_size
+        workers = max(1, workers or cfg.bulk_workers)
+        partitions_per_table = max(1, partitions_per_table or cfg.bulk_partitions_per_table)
+        should_stop = should_stop or (lambda: False)
+        source_options = source_options or {}
+
+        table_mappings: dict[str, dict[str, Any]] = ddl_artifact.get("table_mappings", {})
+        load_levels: list[list[str]] = ddl_artifact.get("load_levels") or [[t] for t in table_mappings.keys()]
+        filter_set = {t.lower() for t in tables_filter} if tables_filter else None
+
+        # Capture source binlog boundary before starting snapshot reads (Section 9 & 10.6)
+        probe_src: SourceAdapter = make_source(source_options)
+        try:
+            start_binlog = probe_src.binlog_position()
+        except Exception:  # noqa: BLE001
+            start_binlog = None
+
+        ordered_tables: list[str] = []
+        for lvl in load_levels:
+            for t in lvl:
+                if t in table_mappings and (filter_set is None or t.lower() in filter_set):
+                    ordered_tables.append(t)
+
+        # Prepare progress & checkpoint rows
+        self._init_plan(
+            migration_id, ordered_tables, table_mappings, probe_src,
+            partitions_per_table=partitions_per_table,
+            batch_size=batch_size,
+            reset_checkpoints=reset_checkpoints,
+        )
+        probe_src.close()
+
+        log_event(
+            migration_id, "INFO", "bulk_loader",
+            f"Bulk migration starting for {len(ordered_tables)} tables (workers={workers}, batch={batch_size})",
+            job_id=job_id,
+            data={"tables": ordered_tables, "binlog_start": start_binlog},
+        )
+
+        started_wall = time.monotonic()
+        total_copied = 0
+        total_bytes = 0
+        total_retries = 0
+        total_rejected = 0
+        rejected_samples: list[dict[str, Any]] = []
+        paused = False
+
+        # Process FK levels sequentially (parents before children); partitions within each table run in parallel
+        for level in load_levels:
+            level_tables = [t for t in level if t in ordered_tables]
+            for tname in level_tables:
+                if should_stop():
+                    paused = True
+                    break
+                res = self._migrate_table(
+                    migration_id=migration_id,
+                    table_name=tname,
+                    mapping=table_mappings[tname],
+                    target=target,
+                    source_options=source_options,
+                    batch_size=batch_size,
+                    workers=workers,
+                    job_id=job_id,
+                    should_stop=should_stop,
+                )
+                total_copied += res["rows_copied"]
+                total_bytes += res["bytes_copied"]
+                total_retries += res["retries"]
+                total_rejected += res["rejected_rows"]
+                rejected_samples.extend(res["rejected_samples"][:10])
+                if res["paused"]:
+                    paused = True
+                    break
+            if paused:
+                break
+
+        elapsed = max(0.001, time.monotonic() - started_wall)
+        overall_rps = round(total_copied / elapsed, 2)
+        overall_mbps = round((total_bytes / (1024 * 1024)) / elapsed, 3)
+        record_metric(migration_id, "bulk_overall_rows_per_sec", overall_rps)
+        record_metric(migration_id, "bulk_overall_mb_per_sec", overall_mbps)
+
+        summary = {
+            "started_binlog": start_binlog,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "paused": paused,
+            "tables_processed": len(ordered_tables),
+            "rows_copied_this_run": total_copied,
+            "bytes_copied_this_run": total_bytes,
+            "elapsed_seconds": round(elapsed, 2),
+            "rows_per_sec": overall_rps,
+            "mb_per_sec": overall_mbps,
+            "retries": total_retries,
+            "rejected_rows": total_rejected,
+            "rejected_samples": rejected_samples[:50],
+        }
+        log_event(
+            migration_id,
+            "WARNING" if paused else "INFO",
+            "bulk_loader",
+            f"Bulk migration {'paused' if paused else 'finished'}: {total_copied:,} rows in {elapsed:.1f}s ({overall_rps:.0f} rows/s)",
+            job_id=job_id,
+            data={"paused": paused, "rows_per_sec": overall_rps, "retries": total_retries, "rejected": total_rejected},
+        )
+        return summary
+
+    # ------------------------------------------------------------------ plan / checkpoints
+    def _init_plan(
+        self,
+        migration_id: str,
+        ordered_tables: list[str],
+        table_mappings: dict[str, dict[str, Any]],
+        source: SourceAdapter,
+        *,
+        partitions_per_table: int,
+        batch_size: int,
+        reset_checkpoints: bool,
+    ) -> None:
+        with session_scope() as session:
+            if reset_checkpoints:
+                for cp in session.scalars(select(BulkCheckpoint).where(BulkCheckpoint.migration_id == migration_id)):
+                    if cp.table_name in ordered_tables:
+                        session.delete(cp)
+                for tp in session.scalars(select(BulkTableProgress).where(BulkTableProgress.migration_id == migration_id)):
+                    if tp.table_name in ordered_tables:
+                        session.delete(tp)
+                session.flush()
+
+            for order_idx, tname in enumerate(ordered_tables):
+                mapping = table_mappings[tname]
+                existing_tp = session.scalar(
+                    select(BulkTableProgress).where(
+                        BulkTableProgress.migration_id == migration_id,
+                        BulkTableProgress.table_name == tname,
+                    )
+                )
+                if existing_tp and existing_tp.status == "completed":
+                    continue
+
+                total_rows = source.count(tname)
+                if existing_tp is None:
+                    existing_tp = BulkTableProgress(
+                        migration_id=migration_id,
+                        table_name=tname,
+                        load_order=order_idx,
+                        status="pending",
+                        total_rows=total_rows,
+                    )
+                    session.add(existing_tp)
+                else:
+                    existing_tp.total_rows = total_rows
+                    existing_tp.load_order = order_idx
+                    if existing_tp.status in ("failed", "paused"):
+                        existing_tp.status = "pending"
+
+                existing_cps = list(
+                    session.scalars(
+                        select(BulkCheckpoint).where(
+                            BulkCheckpoint.migration_id == migration_id,
+                            BulkCheckpoint.table_name == tname,
+                        )
+                    )
+                )
+                if existing_cps:
+                    continue
+
+                pk_cols: list[str] = mapping["primary_key"]
+                col_by_name = {c["name"]: c for c in mapping["columns"]}
+                single_int_pk = (
+                    not mapping.get("synthetic_pk")
+                    and len(pk_cols) == 1
+                    and col_by_name.get(pk_cols[0], {}).get("target_base") in INT_PK_BASES
+                )
+
+                if total_rows == 0:
+                    session.add(BulkCheckpoint(migration_id=migration_id, table_name=tname, partition_id=0, status="completed"))
+                elif single_int_pk and total_rows > batch_size * 2 and partitions_per_table > 1:
+                    lo, hi = source.pk_min_max(tname, pk_cols[0])
+                    if lo is not None and hi is not None:
+                        for pid, (p_lo, p_hi) in enumerate(_build_partitions(int(lo), int(hi), partitions_per_table)):
+                            session.add(
+                                BulkCheckpoint(
+                                    migration_id=migration_id,
+                                    table_name=tname,
+                                    partition_id=pid,
+                                    lower_bound=p_lo,
+                                    upper_bound=p_hi,
+                                    status="pending",
+                                )
+                            )
+                    else:
+                        session.add(BulkCheckpoint(migration_id=migration_id, table_name=tname, partition_id=0, status="pending"))
+                else:
+                    session.add(BulkCheckpoint(migration_id=migration_id, table_name=tname, partition_id=0, status="pending"))
+
+    # ------------------------------------------------------------------ table & partition execution
+    def _migrate_table(
+        self,
+        *,
+        migration_id: str,
+        table_name: str,
+        mapping: dict[str, Any],
+        target: TargetAdapter,
+        source_options: dict[str, Any],
+        batch_size: int,
+        workers: int,
+        job_id: str | None,
+        should_stop: Callable[[], bool],
+    ) -> dict[str, Any]:
+        with session_scope() as session:
+            tp = session.scalar(
+                select(BulkTableProgress).where(
+                    BulkTableProgress.migration_id == migration_id,
+                    BulkTableProgress.table_name == table_name,
+                )
+            )
+            if tp is None or tp.status == "completed":
+                return {"rows_copied": 0, "bytes_copied": 0, "retries": 0, "rejected_rows": 0, "rejected_samples": [], "paused": False}
+
+            cps = list(
+                session.scalars(
+                    select(BulkCheckpoint)
+                    .where(
+                        BulkCheckpoint.migration_id == migration_id,
+                        BulkCheckpoint.table_name == table_name,
+                        BulkCheckpoint.status != "completed",
+                    )
+                    .order_by(BulkCheckpoint.partition_id)
+                )
+            )
+            if not cps:
+                tp.status = "completed"
+                tp.finished_at = utcnow()
+                return {"rows_copied": 0, "bytes_copied": 0, "retries": 0, "rejected_rows": 0, "rejected_samples": [], "paused": False}
+
+            tp.status = "running"
+            if tp.started_at is None:
+                tp.started_at = utcnow()
+            tp.last_error = None
+            total_rows = tp.total_rows
+            prior_copied = tp.rows_copied
+
+        cfg = get_settings()
+        cols_meta = [c for c in mapping["columns"] if not c.get("is_generated")]
+        src_col_names = [c["name"] for c in cols_meta]
+        synthetic_pk = bool(mapping.get("synthetic_pk"))
+        target_col_names = (["_migration_row_id"] if synthetic_pk else []) + src_col_names
+        pk_cols: list[str] = mapping["primary_key"] if not synthetic_pk else src_col_names[:1]
+        col_index = {name: i for i, name in enumerate(src_col_names)}
+        pk_indices = [col_index[c] for c in pk_cols if c in col_index]
+        converters = [make_converter(c["conversion"], nullable=c["nullable"], column=f"{table_name}.{c['name']}") for c in cols_meta]
+        string_pk = [any(c["name"] == p and c["target_base"] in STRING_PK_BASES for c in cols_meta) for p in pk_cols]
+
+        # Cap batch size against Spanner 80k mutations/commit limit (conservative: count each column + 1)
+        max_rows_by_mut = max(1, cfg.spanner_max_mutations // max(1, len(target_col_names) + 1))
+        eff_batch = max(1, min(batch_size, max_rows_by_mut))
+
+        lock = threading.Lock()
+        stats = {
+            "rows_copied": 0,
+            "bytes_copied": 0,
+            "batches": 0,
+            "retries": 0,
+            "rejected_rows": 0,
+            "rejected_samples": [],
+            "paused": False,
+        }
+        t_start = time.monotonic()
+        last_metric_t = t_start
+
+        def run_partition(cp_id: int) -> None:
+            nonlocal last_metric_t
+            src: SourceAdapter = make_source(source_options)
+            try:
+                with session_scope() as s:
+                    cp = s.get(BulkCheckpoint, cp_id)
+                    if cp is None or cp.status == "completed":
+                        return
+                    cp.status = "running"
+                    lower = cp.lower_bound
+                    upper = cp.upper_bound
+                    cursor = from_jsonable(cp.last_pk) if cp.last_pk is not None else None
+
+                while True:
+                    if should_stop():
+                        with lock:
+                            stats["paused"] = True
+                        return
+
+                    def _fetch():
+                        return src.fetch_chunk(
+                            table_name,
+                            src_col_names,
+                            pk_cols,
+                            after=cursor,
+                            lower=lower,
+                            upper=upper,
+                            limit=eff_batch,
+                            binary_order=True,
+                            string_pk=string_pk,
+                        )
+
+                    def _on_retry(attempt: int, exc: BaseException, delay: float) -> None:
+                        with lock:
+                            stats["retries"] += 1
+                        log_event(
+                            migration_id, "WARNING", "bulk_loader",
+                            f"Transient error on {table_name} (attempt {attempt}, retry in {delay:.2f}s): {type(exc).__name__}",
+                            job_id=job_id,
+                        )
+
+                    raw_rows = retry_call(
+                        _fetch, max_retries=cfg.bulk_max_retries, base_delay=cfg.bulk_retry_base_delay,
+                        on_retry=_on_retry, should_stop=should_stop,
+                    )
+                    if not raw_rows:
+                        with session_scope() as s:
+                            cp = s.get(BulkCheckpoint, cp_id)
+                            if cp:
+                                cp.status = "completed"
+                        return
+
+                    converted: list[list[Any]] = []
+                    batch_bytes = 0
+                    for raw in raw_rows:
+                        try:
+                            row = [conv(val) for conv, val in zip(converters, raw)]
+                            if synthetic_pk:
+                                row = [str(uuid.uuid4())] + row
+                            converted.append(row)
+                            batch_bytes += _approx_row_bytes(row)
+                        except ConversionError as exc:
+                            pk_desc = [str(raw[i]) for i in pk_indices]
+                            with lock:
+                                stats["rejected_rows"] += 1
+                                if len(stats["rejected_samples"]) < 20:
+                                    stats["rejected_samples"].append(
+                                        {"table": table_name, "pk": pk_desc, "reason": str(exc)}
+                                    )
+                                rej_now = stats["rejected_rows"]
+                            if rej_now > cfg.bulk_max_rejects_per_table:
+                                raise RuntimeError(
+                                    f"Table {table_name} exceeded max rejected rows ({cfg.bulk_max_rejects_per_table}): {exc}"
+                                ) from exc
+
+                    # Write to Spanner, sub-batching if byte size exceeds safe commit threshold
+                    if converted:
+                        sub_batches = self._split_by_bytes(converted, cfg.spanner_max_commit_bytes)
+                        for sub in sub_batches:
+                            retry_call(
+                                lambda b=sub: target.write_rows(table_name, target_col_names, b),
+                                max_retries=cfg.bulk_max_retries,
+                                base_delay=cfg.bulk_retry_base_delay,
+                                on_retry=_on_retry,
+                                should_stop=should_stop,
+                            )
+
+                    last_raw = raw_rows[-1]
+                    cursor = [last_raw[i] for i in pk_indices]
+
+                    with lock:
+                        stats["rows_copied"] += len(converted)
+                        stats["bytes_copied"] += batch_bytes
+                        stats["batches"] += 1
+                        copied_now = prior_copied + stats["rows_copied"]
+                        elapsed_now = max(0.001, time.monotonic() - t_start)
+                        rps = round(stats["rows_copied"] / elapsed_now, 2)
+                        eta = round(max(0, total_rows - copied_now) / rps, 1) if rps > 0 and total_rows > copied_now else 0.0
+                        retries_now = stats["retries"]
+                        rejected_now = stats["rejected_rows"]
+                        emit_metric = (time.monotonic() - last_metric_t) >= 5.0
+                        if emit_metric:
+                            last_metric_t = time.monotonic()
+
+                    # Persist checkpoint + table progress atomically
+                    with session_scope() as s:
+                        cp = s.get(BulkCheckpoint, cp_id)
+                        if cp:
+                            cp.last_pk = jsonable(cursor)
+                            cp.rows_copied += len(converted)
+                        tp_row = s.scalar(
+                            select(BulkTableProgress).where(
+                                BulkTableProgress.migration_id == migration_id,
+                                BulkTableProgress.table_name == table_name,
+                            )
+                        )
+                        if tp_row:
+                            tp_row.rows_copied = copied_now
+                            tp_row.bytes_copied += batch_bytes
+                            tp_row.batches_committed += 1
+                            tp_row.retries = retries_now
+                            tp_row.rejected_rows = rejected_now
+                            tp_row.rows_per_sec = rps
+                            tp_row.eta_seconds = eta
+
+                    if emit_metric:
+                        record_metric(migration_id, "bulk_rows_per_sec", rps, {"table": table_name})
+                        mbps = round((stats["bytes_copied"] / (1024 * 1024)) / elapsed_now, 3)
+                        record_metric(migration_id, "bulk_mb_per_sec", mbps, {"table": table_name})
+            except Exception as exc:  # noqa: BLE001
+                with session_scope() as s:
+                    cp = s.get(BulkCheckpoint, cp_id)
+                    if cp and cp.status != "completed":
+                        cp.status = "failed"
+                raise
+            finally:
+                src.close()
+
+        cp_ids = [cp.id for cp in cps]
+        n_threads = min(workers, len(cp_ids))
+        error: BaseException | None = None
+        if n_threads == 1:
+            try:
+                run_partition(cp_ids[0])
+            except BaseException as exc:  # noqa: BLE001
+                error = exc
+        else:
+            with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                futs = [pool.submit(run_partition, cid) for cid in cp_ids]
+                for fut in as_completed(futs):
+                    try:
+                        fut.result()
+                    except BaseException as exc:  # noqa: BLE001
+                        if error is None:
+                            error = exc
+
+        with session_scope() as session:
+            tp = session.scalar(
+                select(BulkTableProgress).where(
+                    BulkTableProgress.migration_id == migration_id,
+                    BulkTableProgress.table_name == table_name,
+                )
+            )
+            if tp:
+                if error is not None:
+                    tp.status = "failed"
+                    tp.last_error = str(error)[:1000]
+                elif stats["paused"]:
+                    tp.status = "paused"
+                else:
+                    tp.status = "completed"
+                    tp.eta_seconds = 0.0
+                    tp.finished_at = utcnow()
+
+        if error is not None:
+            raise error
+
+        return stats
+
+    @staticmethod
+    def _split_by_bytes(rows: list[list[Any]], max_bytes: int) -> list[list[list[Any]]]:
+        chunks: list[list[list[Any]]] = []
+        cur: list[list[Any]] = []
+        cur_bytes = 0
+        for r in rows:
+            rb = _approx_row_bytes(r)
+            if cur and cur_bytes + rb > max_bytes:
+                chunks.append(cur)
+                cur = [r]
+                cur_bytes = rb
+            else:
+                cur.append(r)
+                cur_bytes += rb
+        if cur:
+            chunks.append(cur)
+        return chunks

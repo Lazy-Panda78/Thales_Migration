@@ -1,0 +1,197 @@
+"""Cloud Spanner target adapter (GoogleSQL dialect). Works against the real instance or the emulator."""
+from __future__ import annotations
+
+import os
+import threading
+from typing import Any, Sequence
+
+from google.cloud import spanner
+from google.cloud.spanner_v1 import param_types
+
+from app.config import Settings
+from app.connectors import sql_builders as sb
+from app.connectors.base import AggSpec
+
+_PARAM_TYPES = {
+    "INT64": param_types.INT64, "STRING": param_types.STRING, "NUMERIC": param_types.NUMERIC,
+    "FLOAT64": param_types.FLOAT64, "BOOL": param_types.BOOL, "BYTES": param_types.BYTES,
+    "DATE": param_types.DATE, "TIMESTAMP": param_types.TIMESTAMP, "JSON": param_types.JSON,
+}
+
+_client_lock = threading.Lock()
+_clients: dict[tuple, spanner.Client] = {}
+
+
+def _base_type(spanner_type: str) -> str:
+    return spanner_type.split("(")[0].strip().upper()
+
+
+class SpannerTarget:
+    def __init__(self, project: str, instance_id: str, database_id: str, credentials_path: str | None = None,
+                 emulator_host: str | None = None):
+        if emulator_host:
+            os.environ["SPANNER_EMULATOR_HOST"] = emulator_host
+        self.project, self.instance_id, self.database_id = project, instance_id, database_id
+        key = (project, credentials_path, emulator_host)
+        with _client_lock:
+            client = _clients.get(key)
+            if client is None:
+                if credentials_path and not emulator_host:
+                    client = spanner.Client.from_service_account_json(
+                        credentials_path, project=project, disable_builtin_metrics=True
+                    )
+                else:
+                    client = spanner.Client(project=project or None, disable_builtin_metrics=True)
+                _clients[key] = client
+        self.client = client
+        self.instance = client.instance(instance_id)
+        self.database = self.instance.database(database_id)
+
+    @classmethod
+    def from_settings(cls, s: Settings, database: str | None = None) -> "SpannerTarget":
+        creds = s.google_application_credentials
+        if creds and not os.path.exists(creds):
+            creds = None  # fall back to ADC
+        return cls(s.spanner_project, s.spanner_instance, database or s.spanner_database, creds, s.spanner_emulator_host)
+
+    def close(self) -> None:  # client is shared/pooled
+        return None
+
+    # ------------------------------------------------------------------ generic
+    def execute(self, sql: str, params: dict[str, Any] | None = None, types: dict[str, Any] | None = None) -> list[list[Any]]:
+        with self.database.snapshot() as snap:
+            return [list(r) for r in snap.execute_sql(sql, params=params or None, param_types=types or None)]
+
+    def scalar(self, sql: str) -> Any:
+        rows = self.execute(sql)
+        return rows[0][0] if rows else None
+
+    def ping(self) -> dict[str, Any]:
+        if not self.instance.exists():
+            return {"ok": False, "error": f"instance '{self.instance_id}' not found"}
+        if not self.database.exists():
+            return {"ok": False, "error": f"database '{self.database_id}' not found"}
+        self.execute("SELECT 1")
+        return {"ok": True, "instance": self.instance_id, "database": self.database_id, "tables": len(self.list_tables())}
+
+    # ------------------------------------------------------------------ schema introspection
+    def list_tables(self) -> set[str]:
+        rows = self.execute("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = '' AND TABLE_TYPE = 'BASE TABLE'")
+        return {r[0] for r in rows}
+
+    def list_columns(self) -> dict[str, dict[str, dict[str, Any]]]:
+        rows = self.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME, SPANNER_TYPE, IS_NULLABLE, ORDINAL_POSITION "
+            "FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = '' ORDER BY TABLE_NAME, ORDINAL_POSITION"
+        )
+        out: dict[str, dict[str, dict[str, Any]]] = {}
+        for t, c, typ, nullable, pos in rows:
+            out.setdefault(t, {})[c] = {"type": typ, "nullable": nullable == "YES", "ordinal": pos}
+        return out
+
+    def list_indexes(self) -> dict[str, str]:
+        rows = self.execute(
+            "SELECT INDEX_NAME, TABLE_NAME FROM INFORMATION_SCHEMA.INDEXES "
+            "WHERE TABLE_SCHEMA = '' AND INDEX_TYPE = 'INDEX' AND SPANNER_IS_MANAGED = FALSE"
+        )
+        return {r[0]: r[1] for r in rows}
+
+    def list_constraints(self) -> set[str]:
+        rows = self.execute(
+            "SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS "
+            "WHERE CONSTRAINT_SCHEMA = '' AND CONSTRAINT_TYPE IN ('FOREIGN KEY', 'CHECK')"
+        )
+        return {r[0] for r in rows}
+
+    def primary_keys(self) -> dict[str, list[str]]:
+        rows = self.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.INDEX_COLUMNS "
+            "WHERE TABLE_SCHEMA = '' AND INDEX_NAME = 'PRIMARY_KEY' ORDER BY TABLE_NAME, ORDINAL_POSITION"
+        )
+        out: dict[str, list[str]] = {}
+        for t, c in rows:
+            out.setdefault(t, []).append(c)
+        return out
+
+    def get_ddl(self) -> list[str]:
+        self.database.reload()
+        return list(self.database.ddl_statements)
+
+    def apply_ddl(self, statements: list[str], timeout: int = 1200) -> None:
+        if not statements:
+            return
+        op = self.database.update_ddl(statements)
+        op.result(timeout)
+
+    # ------------------------------------------------------------------ data
+    def count(self, table: str) -> int:
+        return int(self.scalar(f"SELECT COUNT(*) FROM {sb.quote(table)}") or 0)
+
+    def write_rows(self, table: str, columns: list[str], rows: list[Sequence[Any]]) -> None:
+        """Idempotent upsert: re-applying a batch after a crash produces the same result."""
+        with self.database.batch() as batch:
+            batch.insert_or_update(table=table, columns=columns, values=[list(r) for r in rows])
+
+    def delete_keys(self, table: str, keys: list[Sequence[Any]]) -> None:
+        """Idempotent delete by primary key tuples."""
+        if not keys:
+            return
+        with self.database.batch() as batch:
+            batch.delete(table=table, keyset=spanner.KeySet(keys=[list(k) for k in keys]))
+
+    def replace_row(self, table: str, columns: list[str], old_key: Sequence[Any], new_row: Sequence[Any]) -> None:
+        """Atomically delete an old primary key and upsert the updated row (CDC PK-change update)."""
+        with self.database.batch() as batch:
+            batch.delete(table=table, keyset=spanner.KeySet(keys=[list(old_key)]))
+            batch.insert_or_update(table=table, columns=columns, values=[list(new_row)])
+
+    def fetch_range(
+        self, table: str, columns: list[str], pk: list[str], pk_types: list[str],
+        after: Sequence[Any] | None = None, until: Sequence[Any] | None = None,
+        lower: Any = None, upper: Any = None,
+    ) -> list[tuple]:
+        bases = [_base_type(t) for t in pk_types]
+        sql, params = sb.build_range_select(
+            table, columns, pk, named=True, after=after, until=until, lower=lower, upper=upper, pk_types=bases,
+        )
+        types = {k: _PARAM_TYPES[v] for k, v in params.type_dict().items() if v in _PARAM_TYPES}
+        return [tuple(r) for r in self.execute(sql, params.as_dict(), types)]
+
+    def read_keys(self, table: str, columns: list[str], keys: list[Sequence[Any]]) -> list[tuple]:
+        if not keys:
+            return []
+        with self.database.snapshot() as snap:
+            ks = spanner.KeySet(keys=[list(k) for k in keys])
+            return [tuple(r) for r in snap.read(table=table, columns=columns, keyset=ks)]
+
+    def aggregates(self, table: str, specs: list[AggSpec], column_types: dict[str, str]) -> dict[str, Any]:
+        bases = {k: _base_type(v) for k, v in column_types.items()}
+        sql, keys = sb.build_aggregate_select(table, specs, dialect="spanner", column_types=bases)
+        row = self.execute(sql)[0]
+        return dict(zip(keys, row))
+
+    def group_counts(self, table: str, column: str) -> dict[Any, int]:
+        return {r[0]: int(r[1]) for r in self.execute(sb.build_group_counts(table, column))}
+
+    def orphan_count(self, table: str, columns: list[str], ref_table: str, ref_columns: list[str]) -> int:
+        return int(self.scalar(sb.build_orphan_count(table, columns, ref_table, ref_columns)) or 0)
+
+
+def ensure_emulator_database(project: str, instance_id: str, database_id: str) -> dict[str, Any]:
+    """Create instance + database on the Spanner emulator (local dev/tests only)."""
+    if not os.environ.get("SPANNER_EMULATOR_HOST"):
+        raise RuntimeError("SPANNER_EMULATOR_HOST is not set; refusing to create resources on a real instance")
+    client = spanner.Client(project=project)
+    instance = client.instance(
+        instance_id, configuration_name=f"projects/{project}/instanceConfigs/emulator-config",
+        display_name=instance_id, node_count=1,
+    )
+    created = []
+    if not instance.exists():
+        instance.create().result(120)
+        created.append("instance")
+    database = instance.database(database_id)
+    if not database.exists():
+        database.create().result(120)
+        created.append("database")
+    return {"created": created, "instance": instance_id, "database": database_id}

@@ -1,0 +1,73 @@
+# MySQL -> Cloud Spanner (GoogleSQL dialect) type mapping catalogue.
+# class: supported | convertible | warning | unsupported
+#   supported    -> direct, lossless mapping
+#   convertible  -> lossless with a deterministic conversion rule (documented below)
+#   warning      -> works, but limits / semantics differ; review required
+#   unsupported  -> no automatic mapping; manual redesign required
+version: 1
+
+# Spanner limits used by the rule engine
+limits:
+  string_max_chars: 2621440        # STRING(MAX)
+  bytes_max: 10485760              # BYTES(MAX), 10 MiB
+  numeric_max_integer_digits: 29
+  numeric_max_scale: 9
+  identifier_max_length: 128
+
+types:
+  tinyint:    {target: INT64, class: supported}
+  smallint:   {target: INT64, class: supported}
+  mediumint:  {target: INT64, class: supported}
+  int:        {target: INT64, class: supported}
+  integer:    {target: INT64, class: supported}
+  bigint:
+    target: INT64
+    class: supported
+    unsigned_class: warning
+    unsigned_note: "BIGINT UNSIGNED values above 9223372036854775807 do not fit INT64; such rows are rejected during bulk load."
+
+  decimal:    {target: NUMERIC, class: supported, note: "Spanner NUMERIC: 29 integer digits, 9 fractional digits."}
+  numeric:    {target: NUMERIC, class: supported}
+  dec:        {target: NUMERIC, class: supported}
+  fixed:      {target: NUMERIC, class: supported}
+  float:      {target: FLOAT64, class: convertible, note: "Single-precision FLOAT widened to FLOAT64."}
+  double:     {target: FLOAT64, class: supported}
+  real:       {target: FLOAT64, class: supported}
+  "double precision": {target: FLOAT64, class: supported}
+
+  char:       {target: STRING, sized: true, class: supported}
+  varchar:    {target: STRING, sized: true, class: supported}
+  tinytext:   {target: STRING, length: 255, class: supported}
+  text:       {target: STRING, length: 65535, class: supported}
+  mediumtext: {target: STRING, length: MAX, class: warning, note: "MEDIUMTEXT can exceed the Spanner cell limit (2,621,440 chars)."}
+  longtext:   {target: STRING, length: MAX, class: warning, note: "LONGTEXT can exceed the Spanner cell limit (2,621,440 chars)."}
+
+  binary:     {target: BYTES, sized: true, class: supported}
+  varbinary:  {target: BYTES, sized: true, class: supported}
+  tinyblob:   {target: BYTES, length: 255, class: supported}
+  blob:       {target: BYTES, length: 65535, class: supported}
+  mediumblob: {target: BYTES, length: MAX, class: warning, note: "MEDIUMBLOB can exceed the Spanner 10 MiB cell limit."}
+  longblob:   {target: BYTES, length: MAX, class: warning, note: "LONGBLOB can exceed the Spanner 10 MiB cell limit."}
+
+  date:       {target: DATE, class: supported, note: "Zero dates (0000-00-00) are converted to NULL."}
+  datetime:   {target: TIMESTAMP, class: convertible, note: "DATETIME has no time zone; values are interpreted as UTC."}
+  timestamp:  {target: TIMESTAMP, class: supported, note: "Read with session time_zone=+00:00 (UTC)."}
+  time:       {target: STRING, length: 20, class: convertible, note: "TIME stored as canonical string [-]HHH:MM:SS[.ffffff]."}
+  year:       {target: INT64, class: convertible}
+
+  json:       {target: JSON, class: supported}
+  enum:       {target: STRING, class: convertible, note: "ENUM stored as STRING with a CHECK constraint on allowed values."}
+  set:        {target: STRING, length: MAX, class: convertible, note: "SET stored as comma-separated STRING."}
+  bit:        {target: BYTES, class: convertible, note: "BIT(1) -> BOOL, BIT(n>1) -> BYTES."}
+  bool:       {target: BOOL, class: supported}
+  boolean:    {target: BOOL, class: supported}
+
+  geometry:           {target: null, class: unsupported}
+  point:              {target: null, class: unsupported}
+  linestring:         {target: null, class: unsupported}
+  polygon:            {target: null, class: unsupported}
+  multipoint:         {target: null, class: unsupported}
+  multilinestring:    {target: null, class: unsupported}
+  multipolygon:       {target: null, class: unsupported}
+  geometrycollection: {target: null, class: unsupported}
+  geomcollection:     {target: null, class: unsupported}
