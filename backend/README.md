@@ -13,7 +13,7 @@ Deterministic, rule-based, agent-orchestrated FastAPI backend + live web dashboa
 | **2b. Schema Deployment Agent** | `app/agents/schema_deployer.py` | Idempotently deploys DDL to Cloud Spanner (skips tables/indexes already present on target) |
 | **3. Bulk Migration Agent** | `app/agents/bulk_loader.py` | FK-ordered, keyset-paginated, parallel-partitioned bulk copy with Spanner mutation/byte guards, retries, poison-row isolation & resumable checkpoints |
 | **4. Data Validation Agent** | `app/agents/validator.py` | 6-level validation: schema, row counts, **aggregates (`SUM`/`MIN`/`MAX`/`COUNT`/ENUM `GROUP BY`)**, **chunked canonical SHA-256 + XOR/SUM64 hashes**, boundary+random samples, and FK orphan checks |
-| **5. Migration Dashboard & SSE** | `app/static/index.html`, `app/api/migrations.py` | Built-in live dashboard at `/` with interactive MySQL/Spanner connection cards, Server-Sent Events (`/stream`), REST APIs (`/docs`), and live CDC start/stop/readiness & lag panel |
+| **5. Migration Dashboard & Realtime** | `app/static/` (`index.html`, `app.js`, `control.js`, `style.css`, `motion.js`, `icons.js`, `neon-realtime.bundle.js`), `app/api/realtime.py` | Integrated 8-page live dashboard at `/` with expandable 11-stage control plane, interactive MySQL/Spanner connection cards (5 auth modes + Google OAuth loopback), **Neon Realtime Live SQL WebSocket** (server-sealed Compact JWE + automatic SSE fallback), keyboard `/` search, Benchmarks/TCO modal, and live CDC/Validation/Cutover panels |
 | **6. Cutover & Recovery Agent** | `app/agents/cutover.py` | Automated readiness gates, interactive operator checklist, source freeze + final validation, and reconciliation-based rollback |
 | **7. Real-Time CDC Agent** | `app/agents/cdc_agent.py`, `app/api/cdc.py`, `app/services/cdc_monitor.py` | Integrated MySQL 8.0 ROW binlog → Cloud Spanner CDC (`mysql-replication`): `INSERT`/`UPDATE`/PK-change/`DELETE`, `UNKNOWN_COL` normalization, retries, DLQ isolation, DB + JSON checkpointing, and MySQL binlog readiness inspection |
 | **Orchestrator & Worker** | `app/orchestration/`, `app/worker.py` | Durable state machine + PostgreSQL `FOR UPDATE SKIP LOCKED` job queue with non-blocking CDC worker threads and stale-worker recovery |
@@ -47,12 +47,15 @@ docker compose --profile demo up --build
   - Point `STATE_DB_URL` at **Azure Database for PostgreSQL Flexible Server** (with `?sslmode=require`; built-in PgBouncer port `6432` is also supported automatically).
   - Use `EXECUTION_MODE=inline` for a single web container, or `EXECUTION_MODE=worker` when running separate `api` and `worker` containers.
 
-### 4. Using Google Cloud SQL for PostgreSQL (Optional)
+### 4. Using Neon Serverless PostgreSQL + Neon Realtime (`$0/month` Recommended)
 ```bash
 cd backend
 cp .env.example .env
-# Set CLOUD_SQL_CONNECTION_NAME and STATE_DB_URL in .env, place credentials in backend/secrets/
-docker compose --profile cloudsql up --build
+# Set STATE_DB_URL / DATABASE_URL, NEON_REALTIME_URL, and NEON_REALTIME_SECRET in .env
+# (PgBouncer pooler `prepare_threshold=None` and `postgresql://` -> `postgresql+psycopg://` are auto-detected)
+# Optional: migrate existing local SQLite state.db metadata into Neon PostgreSQL:
+python scripts/migrate_state_to_postgres.py
+docker compose up --build
 ```
 
 ## Authenticating Cloud Spanner Without Service Account Keys

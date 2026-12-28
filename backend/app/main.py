@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import benchmark, bulk, cdc, connections, cutover, migrations, schema, validation
+from app.api import benchmark, bulk, cdc, connections, cutover, migrations, realtime, schema, validation
 from app.config import get_settings
 from app.db import create_all
 
@@ -60,6 +60,7 @@ def create_app() -> FastAPI:
     app.include_router(validation.router)
     app.include_router(cutover.router)
     app.include_router(benchmark.router)
+    app.include_router(realtime.router)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

@@ -23,6 +23,11 @@ class Settings(BaseSettings):
     # --- control-plane state store (NOT the source or target database) -------------
     state_db_url: str = "sqlite:///./state.db"
 
+    # --- Neon Realtime (optional live SQL WebSocket push for dashboard) -----------
+    neon_realtime_url: str | None = None
+    neon_realtime_secret: SecretStr | None = None
+    neon_realtime_db: str = "neondb"
+
     # --- source: MySQL ------------------------------------------------------------
     mysql_host: str = "localhost"
     mysql_port: int = 3306

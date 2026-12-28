@@ -227,9 +227,9 @@ class _ReusableHTTPServer(HTTPServer):
 def _start_loopback_listener(state: str, pending: dict[str, str]) -> str:
     """One-shot http://localhost:8085/ (or free port) listener for Google OAuth clients."""
     try:
-        server = _ReusableHTTPServer(("127.0.0.1", 8085), BaseHTTPRequestHandler)
+        server = _ReusableHTTPServer(("0.0.0.0", 8085), BaseHTTPRequestHandler)
     except OSError:
-        server = _ReusableHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        server = _ReusableHTTPServer(("0.0.0.0", 0), BaseHTTPRequestHandler)
     port = server.server_address[1]
     redirect_uri = f"http://localhost:{port}/"
     pending["redirect_uri"] = redirect_uri

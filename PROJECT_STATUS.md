@@ -23,8 +23,11 @@
 | **Schema Discovery & Compatibility** | 4 tables, 16 deterministic findings (`F-0001`–`F-0016`) discovered in `3.63s` and approved |
 | **DDL Generation & Live Deploy** | 4 tables, 12 secondary/unique indexes, 3 foreign keys (`16` statements) generated in `0.008s`, deployed live in `15.28s`; idempotent re-deploy verified (`applied=0, existing=16` in `0.71s`) |
 | **Live Bulk Migration** | **3,065,024 / 3,065,024 rows (100.0%)** copied (`customers`: 150,000 @ `1,855 r/s`, `features`: 24, `products`: 15,000 @ `922 r/s`, `orders`: 2,900,000) · **0 rejected rows** · **6 transient network errors auto-recovered** · **2 Pause → Resume checkpoint cycles verified** |
-| **Live Data Validation** | `customers` (150k @ `3,684 r/s`), `features` (24), and `products` (15k @ `1,263 r/s`) all **PASSED 100%** across all 6 checks; `orders` hashed all `2,900,000` rows; `fk_orphans` upgraded to 2-second `HASH_JOIN` + auto-reconnect (awaits source MySQL host coming back online for final pass & Cutover sign-off) |
-| **Automated Test Suite** | **`17 passed in 4.64s`** (`pytest -v`), **0 secret scan hits**, Docker Compose validated |
+| **Live Data Validation** | **100% PASSED (4 / 4 tables · 0 discrepancies)** across all 6 checks (`schema`, `counts`, `aggregates`, `hashes`, `samples`, `fk_orphans`) in `40m 42s`: `orders` (`2,900,000` @ `1,283.6 r/s`), `customers` (`150,000` @ `4,003.3 r/s`), `products` (`15,000` @ `775.4 r/s`), `features` (`24` @ `68.0 r/s`) |
+| **Live Cutover & Completion** | **State: `COMPLETED`** — All **5 / 5** automated readiness gates `PASS`, all **4 / 4** operator checklist items `Done`, final pre-cutover validation `PASSED` (`0` discrepancies), cutover report finalized |
+| **Control-Plane Metadata DB** | **Neon Serverless PostgreSQL 18.7 (`$0/month` free tier)** (`neondb`, TLS `sslmode=require`, PgBouncer pooler `prepare_threshold=None`) storing **1,427 live metadata rows** across all 12 ORM tables (portable across Neon, Docker Postgres, Azure Postgres, and Cloud SQL) |
+| **Integrated Live Dashboard** | Samarth v5 light-mode UI fully wired to live FastAPI REST APIs + **Neon Realtime Live SQL WebSocket** (5 server-sealed JWE streams + SSE fallback) across 8 views, expandable 11-stage control plane, live throughput chart, OAuth loopback, and Benchmarks/TCO modal (**0 JS runtime errors** verified in Chrome CDP) |
+| **Automated Test Suite** | **`19 passed`** (`pytest -v`), **0 secret scan hits**, Docker Compose validated |
 
 ---
 
@@ -36,11 +39,11 @@
 | **2. Schema Discovery & Compatibility** | **Complete & Live Verified** | `app/agents/schema_discovery.py`, `compatibility.py`, `type_mapper.py`, `rules/*.yaml` | Live `INFORMATION_SCHEMA` + binlog inspection AND offline SQLGlot MySQL DDL parser; 35 deterministic YAML compatibility rules with operator approval workflow. |
 | **3. DDL Transform & Deployer** | **Complete & Live Verified** | `app/agents/ddl_transformer.py`, `schema_deployer.py` | Topological FK sort, GoogleSQL DDL (`ENUM` → `CHECK`, nullable unique → `NULL_FILTERED`, global index dedup), idempotent live deployer, and **Two-Phase Fast Bulk Mode** (`defer_indexes=true` builds tables first and auto-creates secondary indexes post-bulk). |
 | **4. Bulk Migration Engine** | **Complete & Live Verified** | `app/agents/bulk_loader.py` | Topological parent-first load, parallel PK range partitions (`workers=6`, `partitions=8`), bounded 1-chunk **pipelined producer–consumer MySQL prefetch** (`fetch_size=5000`, `batch_size=2000`), dynamic 80k mutation budget (`compute_safe_commit_batch`), idempotent `insert_or_update`, exponential backoff retries, binary-split poison-row isolation, durable pause/resume checkpoints. |
-| **5. Multi-Level Data Validation** | **Complete & Hardened** | `app/agents/validator.py`, `values.py`, `connectors/sql_builders.py`, `api/validation.py` | 6 validation levels with live per-table progress bar: (1) Schema parity, (2) Concurrent Row Counts, (3) Concurrent Aggregates (`SUM`/`MIN`/`MAX`/`COUNT`/ENUM `GROUP BY`), (4) **Parallel 6-worker PK-partitioned SHA-256 + XOR/SUM64 hashes** covering `(-∞, +∞)` with overlapped Spanner fetches & transient auto-reconnect, (5) Concurrent Boundary/Random Samples, (6) **2-stage `SELECT DISTINCT` + `LEFT JOIN@{JOIN_METHOD=HASH_JOIN}` FK orphan check** (~2–5s on 2.9M rows). |
-| **6. Real-Time CDC Replication** | **Complete & Unit Verified** | `app/agents/cdc_agent.py`, `services/cdc_monitor.py`, `api/cdc.py`, `scripts/cdc_sync.py`, `check_mysql_cdc.py`, `test_cdc_demo.py` | MySQL 8.0 ROW binlog (`mysql-replication`) → Cloud Spanner `INSERT`/`UPDATE`/PK-change/`DELETE`, `UNKNOWN_COL` normalization, retries, DLQ isolation, DB + `.cdc_checkpoint.json` checkpointing, non-blocking worker threads, lag sparkline & readiness API. |
-| **7. Cutover & Rollback** | **Complete & Unit Verified** | `app/agents/cutover.py`, `api/cutover.py`, `docs/runbook.md` | Automated readiness gates, 4-item operator checklist, optional MySQL `read_only=ON` freeze, frozen-boundary validation, baseline Spanner count capture, and drift-detecting rollback reconciliation report. |
+| **5. Multi-Level Data Validation** | **Complete & Live Verified (0 Discrepancies)** | `app/agents/validator.py`, `values.py`, `connectors/sql_builders.py`, `api/validation.py` | 6 validation levels with live per-table progress bar: (1) Schema parity, (2) Concurrent Row Counts, (3) Concurrent Aggregates (`SUM`/`MIN`/`MAX`/`COUNT`/ENUM `GROUP BY`), (4) **Parallel 6-worker PK-partitioned SHA-256 + XOR/SUM64 hashes** covering `(-∞, +∞)` with overlapped Spanner fetches & transient auto-reconnect, (5) Concurrent Boundary/Random Samples, (6) **2-stage `SELECT DISTINCT` + `LEFT JOIN@{JOIN_METHOD=HASH_JOIN}` FK orphan check**. Live-verified across all 3,065,024 rows with 0 discrepancies. |
+| **6. Real-Time CDC Replication** | **Complete & Unit Verified** | `app/agents/cdc_agent.py`, `services/cdc_monitor.py`, `api/cdc.py`, `scripts/cdc_sync.py`, `check_mysql_cdc.py`, `test_cdc_demo.py` | MySQL 8.0 ROW binlog (`mysql-replication`) → Cloud Spanner `INSERT`/`UPDATE`/PK-change/`DELETE`, `UNKNOWN_COL` normalization, retries, DLQ isolation, DB + `.cdc_checkpoint.json` checkpointing, non-blocking worker threads, and live readiness API. |
+| **7. Cutover & Rollback** | **Complete & Live Verified (`COMPLETED`)** | `app/agents/cutover.py`, `api/cutover.py`, `docs/runbook.md` | Automated readiness gates (5/5 PASS), 4-item operator checklist (4/4 Done), optional MySQL `read_only=ON` freeze, frozen-boundary validation, baseline Spanner count capture, completion sign-off, and drift-detecting rollback reconciliation report. |
 | **8. Benchmark & Cost Suite** | **Complete & Tested** | `app/services/benchmark.py`, `api/benchmark.py`, `scripts/run_benchmark.py`, `docs/BENCHMARK_AND_COST_REPORT.md` | Extracts real migration KPIs, runs Read/Write/Mixed concurrency benchmarks (TPS + p50/p95/p99), models `1M → 10M → 100M` scalability across Spanner PU tiers, and estimates TCO & downtime avoided. |
-| **9. Control Plane, Worker & Docker** | **Complete & Verified** | `app/orchestration/state_machine.py`, `jobs.py`, `worker.py`, `db.py`, `Dockerfile`, `docker-compose.yml` | 16-state durable FSM, atomic Postgres `SKIP LOCKED` / SQLite worker claiming, stale heartbeat reclaim, Docker Compose (`postgres` + `api` + `worker`), Azure App Service (`${PORT}`) & Azure Postgres/PgBouncer (`:6432`) ready. |
+| **9. Control Plane, Worker & Docker** | **Complete & Live Verified** | `app/orchestration/state_machine.py`, `jobs.py`, `worker.py`, `db.py`, `services/neon_realtime.py`, `api/realtime.py`, `Dockerfile`, `docker-compose.yml`, `scripts/migrate_state_to_postgres.py` | 16-state durable FSM, atomic Postgres `SKIP LOCKED` / SQLite worker claiming, stale heartbeat reclaim, Docker Compose (`postgres` + `api` + `worker` + OAuth loopback `:8085`), **Neon Serverless PostgreSQL 18.7 + Neon Realtime**, Azure Postgres/PgBouncer (`:6432`), and Cloud SQL ready. |
 
 ---
 
@@ -69,20 +72,19 @@ backend/
 │   ├── orchestration/          # state_machine, jobs
 │   ├── rules/                  # type_mappings.yaml, compatibility_rules.yaml
 │   ├── services/               # connection_store, events, cdc_monitor, benchmark
-│   └── static/index.html       # Self-contained dark-mode live dashboard (7 tabs + ?tab= deep links)
+│   ├── static/                 # Integrated 8-page light-mode live dashboard (index.html, app.js, control.js, style.css, motion.js, icons.js, neon-realtime.bundle.js)
 └── tests/
     ├── conftest.py / fakes.py
     ├── test_schema_agents.py   # 3 tests
     ├── test_end_to_end.py      # 5 tests
     ├── test_cdc_agent.py       # 4 tests
-    ├── test_connections.py     # 2 tests
-    └── test_benchmark.py       # 3 tests  (Total: 17 passed)
+    ├── test_connections.py     # 4 tests
+    └── test_benchmark.py       # 3 tests  (Total: 19 passed)
 ```
 
 ---
 
-## 5. Remaining Live Actions
+## 5. Optional Follow-Ups
 
-1. **Final Live Validation & Cutover Sign-Off:** Once the source MySQL host (`<MYSQL_HOST>`) is back online, start `uvicorn app.main:app` + `python -m app.worker` and run **Validation → Cutover (`COMPLETED`)** (~30 min total with the new 6-worker parallel validator + 2-second `HASH_JOIN` `fk_orphans`).
-2. **Live CDC Demo:** Once the MySQL admin grants `REPLICATION SLAVE, REPLICATION CLIENT` to `'<MYSQL_USER>'@'<CLIENT_HOST>'`, test live `INSERT`/`UPDATE`/`DELETE` streaming from Tab 5 and `scripts/test_cdc_demo.py`.
-3. **Regenerate Final Status Report:** After Validation & Cutover reach `COMPLETED`, re-capture the live dashboard screenshots and regenerate the final status report PDF.
+1. **Live CDC Streaming Demo:** Once the source MySQL admin grants `REPLICATION SLAVE, REPLICATION CLIENT` to `'<MYSQL_USER>'@'<CLIENT_HOST>'`, test live `INSERT`/`UPDATE`/`DELETE` streaming from the **CDC replication** tab or `scripts/test_cdc_demo.py` (all other binlog checks — `log_bin=ON`, `ROW`, `FULL`, 30-day retention — are already passing).
+2. **Merge `backend` → `main`:** Open a PR on GitHub to sync the integrated v5 dashboard, Neon Postgres + Neon Realtime integration, and final `COMPLETED` documentation into `main`.
