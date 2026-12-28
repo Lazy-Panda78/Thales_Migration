@@ -1,0 +1,27 @@
+# Python virtual environment
+migration_env/
+venv/
+.venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Secrets & local env overrides
+.env
+*.pem
+*.key
+*service-account*.json
+application_default_credentials.json
+
+# Runtime checkpoints & temp files
+.migration_checkpoint.json
+.cdc_checkpoint.json
+*.tmp
+
+# Local backups & IDE noise
+backup_emulator_poc/
+.vscode/
+.idea/

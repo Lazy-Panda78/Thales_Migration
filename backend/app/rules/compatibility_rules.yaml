@@ -1,0 +1,232 @@
+# Compatibility rule catalogue. Each rule is evaluated by app/agents/compatibility.py (check function keyed by id).
+# classification: supported | convertible | warning | unsupported
+# requires_approval: operator must acknowledge before the DDL can be approved.
+version: 1
+rules:
+  # ---------------- types ----------------
+  - id: TYPE_UNSUPPORTED
+    object_type: column
+    classification: unsupported
+    requires_approval: true
+    title: Data type has no Spanner equivalent
+    recommendation: Redesign the column (e.g. spatial -> STRING WKT / BYTES WKB, or move to a dedicated store).
+  - id: TYPE_CONVERTIBLE
+    object_type: column
+    classification: convertible
+    requires_approval: false
+    title: Data type converted with a deterministic rule
+    recommendation: Review the conversion note; validation compares canonicalised values.
+  - id: TYPE_LIMIT_WARNING
+    object_type: column
+    classification: warning
+    requires_approval: false
+    title: Data type may exceed Spanner limits
+    recommendation: Check maximum actual value size in the source before migration.
+  - id: UNSIGNED_BIGINT_RANGE
+    object_type: column
+    classification: warning
+    requires_approval: true
+    title: BIGINT UNSIGNED may overflow INT64
+    recommendation: Verify MAX(column) <= 9223372036854775807 or remap to NUMERIC/STRING.
+  - id: DECIMAL_PRECISION_EXCEEDED
+    object_type: column
+    classification: warning
+    requires_approval: true
+    title: DECIMAL precision/scale exceeds Spanner NUMERIC
+    recommendation: Column is mapped to STRING to stay lossless; application must parse it.
+  - id: DATETIME_TIMEZONE
+    object_type: column
+    classification: convertible
+    requires_approval: false
+    title: DATETIME has no time zone
+    recommendation: Values are interpreted as UTC. Confirm the application stores UTC.
+  - id: ON_UPDATE_CURRENT_TIMESTAMP
+    object_type: column
+    classification: warning
+    requires_approval: true
+    title: ON UPDATE CURRENT_TIMESTAMP is not supported
+    recommendation: Set the value in the application or use allow_commit_timestamp + PENDING_COMMIT_TIMESTAMP().
+  - id: DEFAULT_NOT_TRANSLATED
+    object_type: column
+    classification: warning
+    requires_approval: false
+    title: Column default could not be translated
+    recommendation: Default is omitted; set it in the application or add a GoogleSQL default manually.
+  - id: GENERATED_COLUMN
+    object_type: column
+    classification: warning
+    requires_approval: true
+    title: Generated column expression translated automatically
+    recommendation: Review the transpiled GoogleSQL expression for semantic equivalence.
+  - id: CHARSET_NOT_UTF8MB4
+    object_type: column
+    classification: warning
+    requires_approval: false
+    title: Non utf8mb4 character set
+    recommendation: Spanner STRING is UTF-8. Verify the source data decodes cleanly.
+
+  # ---------------- keys ----------------
+  - id: NO_PRIMARY_KEY
+    object_type: table
+    classification: unsupported
+    requires_approval: true
+    title: Table has no primary key
+    recommendation: Spanner requires a primary key. Add one in the source or approve the synthetic UUID key.
+  - id: AUTO_INCREMENT
+    object_type: column
+    classification: convertible
+    requires_approval: false
+    title: AUTO_INCREMENT is not supported
+    recommendation: Existing values are migrated as-is. For new rows use a bit-reversed sequence or UUIDs.
+  - id: SEQUENTIAL_PK_HOTSPOT
+    object_type: table
+    classification: warning
+    requires_approval: false
+    title: Monotonic primary key may hotspot
+    recommendation: After cutover avoid sequential key generation (bit-reversed sequence / UUID / hash prefix).
+  - id: CASE_INSENSITIVE_KEY
+    object_type: index
+    classification: warning
+    requires_approval: false
+    title: Case-insensitive collation on a key/unique column
+    recommendation: MySQL _ci collations treat 'A' = 'a'; Spanner compares binary. Check for case-variant duplicates.
+
+  # ---------------- constraints ----------------
+  - id: FK_UNSUPPORTED_DELETE_ACTION
+    object_type: foreign_key
+    classification: warning
+    requires_approval: true
+    title: ON DELETE SET NULL / SET DEFAULT not supported
+    recommendation: Emitted as NO ACTION; implement the behaviour in the application.
+  - id: FK_ON_UPDATE_ACTION
+    object_type: foreign_key
+    classification: warning
+    requires_approval: false
+    title: ON UPDATE referential action not supported
+    recommendation: Spanner primary keys are immutable; update = delete + insert in the application.
+  - id: INTERLEAVE_CANDIDATE
+    object_type: foreign_key
+    classification: supported
+    requires_approval: false
+    title: Table could be interleaved in its parent
+    recommendation: Child PK starts with parent PK; consider INTERLEAVE IN PARENT for locality.
+  - id: CHECK_CONSTRAINT
+    object_type: table
+    classification: convertible
+    requires_approval: false
+    title: CHECK constraint translated
+    recommendation: Review the transpiled expression.
+
+  # ---------------- indexes ----------------
+  - id: INDEX_PREFIX_LENGTH
+    object_type: index
+    classification: warning
+    requires_approval: false
+    title: Prefix index length is not supported
+    recommendation: Full column is indexed; watch the 8 KiB key size limit.
+  - id: INDEX_FULLTEXT
+    object_type: index
+    classification: unsupported
+    requires_approval: true
+    title: FULLTEXT index not supported
+    recommendation: Redesign with Spanner full-text search (TOKENLIST + SEARCH INDEX).
+  - id: INDEX_SPATIAL
+    object_type: index
+    classification: unsupported
+    requires_approval: true
+    title: SPATIAL index not supported
+    recommendation: Redesign geospatial access (e.g. S2 cell id column + index).
+  - id: INDEX_EXPRESSION
+    object_type: index
+    classification: unsupported
+    requires_approval: true
+    title: Functional index key part not supported
+    recommendation: Create a stored generated column for the expression and index it.
+  - id: INDEX_RENAMED
+    object_type: index
+    classification: convertible
+    requires_approval: false
+    title: Index renamed (Spanner index names are database-global)
+    recommendation: Update query hints that reference the index name.
+  - id: UNIQUE_NULLABLE
+    object_type: index
+    classification: convertible
+    requires_approval: false
+    title: Unique index on nullable column uses NULL_FILTERED
+    recommendation: Matches MySQL semantics (multiple NULLs allowed); NULL rows are not in the index.
+
+  # ---------------- objects ----------------
+  - id: RESERVED_KEYWORD
+    object_type: identifier
+    classification: convertible
+    requires_approval: false
+    title: Identifier is a GoogleSQL reserved keyword
+    recommendation: Identifier is quoted with backticks in DDL; queries must quote it too.
+  - id: IDENTIFIER_TOO_LONG
+    object_type: identifier
+    classification: unsupported
+    requires_approval: true
+    title: Identifier longer than 128 characters
+    recommendation: Rename the object.
+  - id: ENGINE_NOT_INNODB
+    object_type: table
+    classification: warning
+    requires_approval: false
+    title: Non-transactional storage engine
+    recommendation: Consistent snapshots are not possible; freeze writes on this table during bulk load.
+  - id: LARGE_TABLE
+    object_type: table
+    classification: supported
+    requires_approval: false
+    title: Large table
+    recommendation: Bulk loader uses parallel primary-key partitions and checkpoints.
+  - id: VIEW_MANUAL
+    object_type: view
+    classification: warning
+    requires_approval: true
+    title: View requires manual translation
+    recommendation: Recreate as a Spanner view (SQL SECURITY INVOKER) after reviewing the SQL.
+  - id: TRIGGER_UNSUPPORTED
+    object_type: trigger
+    classification: unsupported
+    requires_approval: true
+    title: Triggers are not supported
+    recommendation: Move logic to the application or a change-stream consumer.
+  - id: ROUTINE_UNSUPPORTED
+    object_type: routine
+    classification: unsupported
+    requires_approval: true
+    title: Stored procedures / functions are not supported
+    recommendation: Re-implement in the application/service layer.
+  - id: EVENT_UNSUPPORTED
+    object_type: event
+    classification: unsupported
+    requires_approval: true
+    title: Scheduled events are not supported
+    recommendation: Use Cloud Scheduler / a job runner.
+
+  # ---------------- source readiness (CDC) ----------------
+  - id: BINLOG_DISABLED
+    object_type: source
+    classification: warning
+    requires_approval: false
+    title: Binary log is disabled
+    recommendation: Enable log_bin; CDC (binlog/Debezium) cannot run without it.
+  - id: BINLOG_FORMAT_NOT_ROW
+    object_type: source
+    classification: warning
+    requires_approval: false
+    title: binlog_format is not ROW
+    recommendation: Set binlog_format=ROW for CDC.
+  - id: BINLOG_ROW_IMAGE_NOT_FULL
+    object_type: source
+    classification: warning
+    requires_approval: false
+    title: binlog_row_image is not FULL
+    recommendation: Set binlog_row_image=FULL so UPDATE/DELETE events carry complete rows.
+  - id: BINLOG_RETENTION_SHORT
+    object_type: source
+    classification: warning
+    requires_approval: false
+    title: Binlog retention may be too short
+    recommendation: Retain binlogs longer than bulk-load duration + outage headroom (>= 3 days recommended).
