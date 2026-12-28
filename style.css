@@ -161,3 +161,80 @@ dialog{width:min(510px,94vw);border:0;border-radius:22px;padding:0;color:var(--i
 .control .runName small{margin-left:0}
 }
 
+/* Motion and stable disclosure headers */
+:root{--soft:cubic-bezier(.2,.75,.25,1);--fold-ease:cubic-bezier(.37,0,.19,1)}
+.control .symbol svg{width:18px;height:18px}
+.control .caret,.checkpointToggle svg{transition:transform 255ms var(--soft),background-color 150ms ease}
+.control[data-expanded="true"] .fold{background:#f7faff}
+.control[data-expanded="true"] .fold:hover{background:#eff5fe}
+.control .fold{position:relative;gap:12px}
+.control .fold:active .symbol{background:#d4e6ff}
+.planeInside{border-top:1px solid var(--line)}
+.planeIntro{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:18px var(--gutter);flex-wrap:wrap}
+.planeIntro h2{font-size:1.14rem;line-height:1.35;margin-bottom:3px}
+.planeIntro .stream{position:static;flex-shrink:0;background:#eef5ff;color:#235da8;height:32px;font-size:.82rem;padding:0 13px}
+.control .fold .caret{flex-shrink:0}
+.control,.progress,.route,.wrap{overflow-anchor:none}
+.reveal{display:grid;grid-template-rows:1fr;opacity:1;visibility:visible;transition:grid-template-rows 310ms var(--fold-ease),opacity 200ms 55ms ease-out,visibility 0s}
+.reveal>.clip{min-height:0;overflow:hidden}
+.reveal[inert],.expanded[inert] .reveal{grid-template-rows:0fr;opacity:0;visibility:hidden;transition:grid-template-rows 275ms var(--fold-ease),opacity 165ms ease-in,visibility 0s 275ms}
+.reveal>.clip>div{transition:transform 285ms var(--soft)}
+.reveal[inert]>.clip>div,.expanded[inert] .clip>div{transform:translateY(-6px)}
+.tablebox{scroll-margin-top:4px}
+.progress tr.expanded td:first-child{padding:0;border:none;height:auto;position:static;width:auto}
+.partitionBody{padding:16px 23px;border-top:1px solid #dfe8f3}
+.checkpointToggle[aria-expanded="true"] svg{transform:rotate(90deg)}
+.progress tr[data-do]{transition:background-color .16s}
+.progress tr[data-do]:active{background:#e7f0ff}
+.control .runActions button,.control .fold,button,select,.filter,a{transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s,scale 125ms var(--soft)}
+main button:not(:disabled,:where(.fold,.workflow button,.steps button,.checkpointToggle)):active,dialog button:active,a:active{scale:.98}
+.workflow button .node,.steps button i{transition:scale 160ms var(--soft),box-shadow .16s ease,background-color .16s}
+.workflow button:hover .node,.steps button:hover i{scale:1.07}
+.workflow button:active .node,.steps button:active i{scale:.92}
+input,textarea{transition:background-color .18s,border-color .18s,box-shadow .18s}
+main{transition:margin-left 245ms var(--soft)}
+body.collapse aside,aside{display:flex;transition:transform .24s var(--soft),opacity .18s,visibility 0s}
+@media(min-width:991px){
+ body.collapse aside{transform:translateX(-100%);opacity:0;visibility:hidden;transition:transform .24s var(--soft),opacity .18s,visibility 0s .24s}
+}
+@media(max-width:990px){
+ body:not(.open) aside{visibility:hidden;transform:translateX(-100%);opacity:0;transition:transform .24s var(--soft),opacity .18s,visibility 0s .24s}
+ body.open aside{transform:none;opacity:1;visibility:visible}
+ #mask,body.open #mask{position:fixed;inset:0;z-index:4;background:#19335a55;transition:opacity .2s}
+ #mask{pointer-events:none;opacity:0}
+ body.open #mask{opacity:1;pointer-events:auto}
+}
+@media(max-width:700px){
+ .progress tr.expanded td:first-child{width:100%}
+ .partitionBody{padding:14px}
+}
+@container console (max-width:755px){
+ .planeIntro{padding-block:15px;gap:10px}
+ .planeIntro h2{font-size:1rem}
+ .brief>span:last-child{display:none}
+}
+@container console (max-width:590px){
+ .control .fold{gap:8px}
+ .control .fold .symbol{width:28px;height:28px}
+ .planeTitle strong{font-size:.92rem}
+ .brief{margin-left:auto}
+ .brief>span:first-child{font-size:.77rem;line-height:1.3}
+ .planeIntro .sub{font-size:.82rem}
+}
+@container console (max-width:365px){
+ .control .fold .brief{display:none}
+}
+dialog{opacity:0;translate:0 9px;scale:.985;transition:opacity .16s ease-in,translate .17s ease-in,scale .17s ease-in,display .18s allow-discrete,overlay .18s allow-discrete}
+dialog[open]{opacity:1;translate:0;scale:1;transition:opacity .19s ease-out,translate .24s var(--soft),scale .24s var(--soft),display .24s allow-discrete,overlay .24s allow-discrete}
+dialog::backdrop{opacity:0;transition:opacity .18s,display .18s allow-discrete,overlay .18s allow-discrete}
+dialog[open]::backdrop{opacity:1}
+@starting-style{
+ dialog[open]{opacity:0;translate:0 10px;scale:.98}
+ dialog[open]::backdrop{opacity:0}
+}
+.outgoing{position:absolute;inset-inline:0;height:100%;z-index:2;pointer-events:none;overflow:clip;contain:strict;user-select:none}
+.outgoing>.surface{position:absolute;overflow:clip;background:white}
+.outgoing *{pointer-events:none!important}
+@media(prefers-reduced-motion:reduce){
+ *,*::before,*::after,dialog::backdrop{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+}
