@@ -1,0 +1,31 @@
+const paths={
+menu:'M3 6h18M3 12h18M3 18h18',down:'m6 9 6 6 6-6',chevron:'m9 6 6 6-6 6',plus:'M5 12h14M12 5v14',close:'m6 6 12 12M18 6 6 18',check:'m4.5 12 5 5 10-10',
+search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',project:'M3 3h6v6H3zM15 3h6v6h-6zM9 15h6v6H9zM9 6h6M6 9v3h12V9M12 12v3',
+book:'M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14',
+bell:'M18 8a6 6 0 1 0-12 0c0 5-1 6-3 9h18c-2-3-3-4-3-9M10 20q2 3 4 0',
+overview:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+link:'m9 15 6-6M8 10l-4 4a4.25 4.25 0 0 0 6 6l4-4M16 14l4-4a4.25 4.25 0 0 0-6-6l-4 4',
+schema:'M8 3h8v5H8zM3 16h7v5H3zM14 16h7v5h-7zM12 8v4M6.5 16v-4h11v4',
+bulk:'M3 7h17l-4.5-4.5M20 7l-4.5 4.5M21 17H4l4.5 4.5M4 17l4.5-4.5',
+shield:'M12 2 4 5v6c0 5.3 4 9 8 11 4-2 8-5.7 8-11V5zM8.5 11.5l2.5 2.6 4.7-5',
+pulse:'M2 12h5l3-9 4 18 3-9h5',
+branch:'M5 19v-1c0-6 12-6 12-12V3m-4 4 4-4 4 4M5 14V3m-3 3 3-3 3 3M16 14l3 5',
+logs:'M5 2.5h10l4 4v15H5zM14 3v5h5M9 12h6M9 16h6M9 8h1',
+gear:'M10 2h4l.7 2.6 2 .9 2.5-1 2.1 3.6-2.1 2v3.6l2.1 2-2.1 3.7-2.7-1.1-1.9 1.1L14 22h-4l-.6-2.6-2-1.1-2.6 1.1-2.1-3.7 2.1-2v-3.6l-2.1-2 2.1-3.6 2.5 1 2-.9zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',
+help:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M9 9a3 3 0 0 1 6 0c0 2-3 2.4-3 5M12 17h.01',
+refresh:'M20 10A8.3 8.3 0 1 0 19.7 16M20 4v6h-6',
+pause:'M8 5v14m8-14v14',play:'M6 3.5 20 12 6 20.5z',
+table:'M3 4h18v16H3zM3 10h18M9 10v10M3 15h18',
+filter:'M3 6h18M6 12h12M10 18h4',download:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
+tune:'M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0',
+time:'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 0 1 19 0M12 6v6l4 2',
+info:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 16v-5m0-3v-.1',
+db:'M21 6c0 5-18 5-18 0s18-5 18 0v12c0 5-18 5-18 0V6m0 6c0 5 18 5 18 0',
+arrow:'M4 12h16m-6-6 6 6-6 6',more:'M5 12h.1M12 12h.1M19 12h.1',
+copy:'M8 8h12v13H8zM4 16V3h11',
+reset:'M4 10a8 8 0 1 1 1 7M4 4v6h6',
+code:'m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16',
+};
+const ic=(name,size=20)=>'<svg aria-hidden="true" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="'+(name==='pause'||name==='more'?3:1.8)+'" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>';
+const mysql='<img class="mysql" src="/static/mysql.webp" alt="" width="46" height="46">';
+const spanner='<svg width="40" height="40" viewBox="0 0 44 44" fill="none"><path fill="#4285f4" d="M10 3h24l10 19-10 19H10L0 22z"/><path fill="#2463d1" d="M26 10l15 17-7 14h-9l-12-12z"/><ellipse cx="22" cy="14" rx="9" ry="4" fill="white"/><path fill="white" d="M13 17q8.8 5.5 18 0v5q-9 6-18 0zm0 8q9 5.5 18 0v4q-9 7-18 0z"/></svg>';

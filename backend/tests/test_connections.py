@@ -125,3 +125,26 @@ def test_target_connection_service_account_validation_and_migration_inheritance(
     assert rst.status_code == 200
     assert rst.json()["source"]["origin"] == "env"
     assert rst.json()["target"]["origin"] == "env"
+
+
+def test_integrated_dashboard_assets_served(env):
+    c = env["client"]
+    root = c.get("/")
+    assert root.status_code == 200
+    assert "/static/app.js" in root.text
+    assert "/static/control.js" in root.text
+    for asset in (
+        "/static/style.css",
+        "/static/icons.js",
+        "/static/motion.js",
+        "/static/control.js",
+        "/static/app.js",
+        "/static/thales.webp",
+        "/static/mysql.webp",
+        "/static/mark.svg",
+        "/static/Regular.ttf",
+        "/static/Bold.ttf",
+    ):
+        resp = c.get(asset)
+        assert resp.status_code == 200 and len(resp.content) > 0, f"Missing static asset: {asset}"
+

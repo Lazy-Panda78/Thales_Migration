@@ -24,7 +24,9 @@
 | **DDL Generation & Live Deploy** | 4 tables, 12 secondary/unique indexes, 3 foreign keys (`16` statements) generated in `0.008s`, deployed live in `15.28s`; idempotent re-deploy verified (`applied=0, existing=16` in `0.71s`) |
 | **Live Bulk Migration** | **3,065,024 / 3,065,024 rows (100.0%)** copied (`customers`: 150,000 @ `1,855 r/s`, `features`: 24, `products`: 15,000 @ `922 r/s`, `orders`: 2,900,000) · **0 rejected rows** · **6 transient network errors auto-recovered** · **2 Pause → Resume checkpoint cycles verified** |
 | **Live Data Validation** | `customers` (150k @ `3,684 r/s`), `features` (24), and `products` (15k @ `1,263 r/s`) all **PASSED 100%** across all 6 checks; `orders` hashed all `2,900,000` rows; `fk_orphans` upgraded to 2-second `HASH_JOIN` + auto-reconnect (awaits source MySQL host coming back online for final pass & Cutover sign-off) |
-| **Automated Test Suite** | **`17 passed in 4.64s`** (`pytest -v`), **0 secret scan hits**, Docker Compose validated |
+| **Control-Plane Metadata DB** | **Google Cloud SQL for PostgreSQL 16** (`thales-migration-state`, `asia-south1`, TLS-encrypted `sslmode=require`) storing all 12 ORM tables (migrations, saved UI connections, checkpoints, artifacts, logs, metrics, audit trail) |
+| **Integrated Live Dashboard** | Samarth v5 light-mode UI fully wired to live FastAPI REST APIs + SSE (`/stream`) across 8 views, expandable 11-stage control plane, live throughput chart, OAuth loopback, and Benchmarks/TCO modal (**0 JS runtime errors** verified in Chrome CDP) |
+| **Automated Test Suite** | **`18 passed`** (`pytest -v`), **0 secret scan hits**, Docker Compose validated |
 
 ---
 
@@ -40,7 +42,7 @@
 | **6. Real-Time CDC Replication** | **Complete & Unit Verified** | `app/agents/cdc_agent.py`, `services/cdc_monitor.py`, `api/cdc.py`, `scripts/cdc_sync.py`, `check_mysql_cdc.py`, `test_cdc_demo.py` | MySQL 8.0 ROW binlog (`mysql-replication`) → Cloud Spanner `INSERT`/`UPDATE`/PK-change/`DELETE`, `UNKNOWN_COL` normalization, retries, DLQ isolation, DB + `.cdc_checkpoint.json` checkpointing, non-blocking worker threads, lag sparkline & readiness API. |
 | **7. Cutover & Rollback** | **Complete & Unit Verified** | `app/agents/cutover.py`, `api/cutover.py`, `docs/runbook.md` | Automated readiness gates, 4-item operator checklist, optional MySQL `read_only=ON` freeze, frozen-boundary validation, baseline Spanner count capture, and drift-detecting rollback reconciliation report. |
 | **8. Benchmark & Cost Suite** | **Complete & Tested** | `app/services/benchmark.py`, `api/benchmark.py`, `scripts/run_benchmark.py`, `docs/BENCHMARK_AND_COST_REPORT.md` | Extracts real migration KPIs, runs Read/Write/Mixed concurrency benchmarks (TPS + p50/p95/p99), models `1M → 10M → 100M` scalability across Spanner PU tiers, and estimates TCO & downtime avoided. |
-| **9. Control Plane, Worker & Docker** | **Complete & Verified** | `app/orchestration/state_machine.py`, `jobs.py`, `worker.py`, `db.py`, `Dockerfile`, `docker-compose.yml` | 16-state durable FSM, atomic Postgres `SKIP LOCKED` / SQLite worker claiming, stale heartbeat reclaim, Docker Compose (`postgres` + `api` + `worker`), Azure App Service (`${PORT}`) & Azure Postgres/PgBouncer (`:6432`) ready. |
+| **9. Control Plane, Worker & Docker** | **Complete & Live Verified** | `app/orchestration/state_machine.py`, `jobs.py`, `worker.py`, `db.py`, `Dockerfile`, `docker-compose.yml`, `scripts/migrate_state_to_postgres.py` | 16-state durable FSM, atomic Postgres `SKIP LOCKED` / SQLite worker claiming, stale heartbeat reclaim, Docker Compose (`postgres` + `api` + `worker` + OAuth loopback `:8085`), **Google Cloud SQL PostgreSQL 16** & Azure Postgres/PgBouncer (`:6432`) ready. |
 
 ---
 
@@ -69,14 +71,14 @@ backend/
 │   ├── orchestration/          # state_machine, jobs
 │   ├── rules/                  # type_mappings.yaml, compatibility_rules.yaml
 │   ├── services/               # connection_store, events, cdc_monitor, benchmark
-│   └── static/index.html       # Self-contained dark-mode live dashboard (7 tabs + ?tab= deep links)
+│   ├── static/                 # Integrated 8-page light-mode live dashboard (index.html, app.js, control.js, style.css, motion.js, icons.js)
 └── tests/
     ├── conftest.py / fakes.py
     ├── test_schema_agents.py   # 3 tests
     ├── test_end_to_end.py      # 5 tests
     ├── test_cdc_agent.py       # 4 tests
-    ├── test_connections.py     # 2 tests
-    └── test_benchmark.py       # 3 tests  (Total: 17 passed)
+    ├── test_connections.py     # 3 tests
+    └── test_benchmark.py       # 3 tests  (Total: 18 passed)
 ```
 
 ---

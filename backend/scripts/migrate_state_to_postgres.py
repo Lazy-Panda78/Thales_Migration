@@ -1,0 +1,123 @@
+"""Idempotently migrate control-plane metadata from local SQLite (state.db) to PostgreSQL (e.g., Google Cloud SQL)."""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session
+
+# Ensure `backend/` is on sys.path when invoked as `python scripts/migrate_state_to_postgres.py`
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.config import get_settings
+from app.db import Base
+from app.models import (
+    Artifact,
+    AuditEvent,
+    BulkCheckpoint,
+    BulkTableProgress,
+    CdcHeartbeat,
+    ConnectionConfig,
+    Job,
+    LogEvent,
+    ManualCheck,
+    MetricSample,
+    Migration,
+    StateTransition,
+)
+
+# Parent-first FK order
+ORDERED_MODELS = [
+    ConnectionConfig,
+    Migration,
+    Job,
+    StateTransition,
+    AuditEvent,
+    Artifact,
+    BulkTableProgress,
+    BulkCheckpoint,
+    LogEvent,
+    MetricSample,
+    CdcHeartbeat,
+    ManualCheck,
+]
+
+SERIAL_TABLES = [
+    "state_transitions",
+    "audit_events",
+    "artifacts",
+    "bulk_table_progress",
+    "bulk_checkpoints",
+    "log_events",
+    "metric_samples",
+    "cdc_heartbeats",
+    "manual_checks",
+]
+
+
+def migrate_state(sqlite_url: str, pg_url: str, batch_size: int = 500) -> dict[str, int]:
+    src_engine = create_engine(sqlite_url, connect_args={"check_same_thread": False})
+    dst_engine = create_engine(pg_url, pool_pre_ping=True)
+
+    # Create all 12 tables on target PostgreSQL
+    Base.metadata.create_all(dst_engine)
+
+    copied: dict[str, int] = {}
+    is_pg = dst_engine.dialect.name == "postgresql"
+
+    with Session(src_engine) as src, Session(dst_engine) as dst:
+        for model in ORDERED_MODELS:
+            rows = list(src.scalars(select(model)))
+            cols = [c.name for c in model.__table__.columns]
+            payloads = [{c: getattr(row, c) for c in cols} for row in rows]
+            if payloads:
+                if is_pg:
+                    for i in range(0, len(payloads), batch_size):
+                        stmt = pg_insert(model.__table__).values(payloads[i : i + batch_size]).on_conflict_do_nothing()
+                        dst.execute(stmt)
+                else:
+                    for data in payloads:
+                        dst.merge(model(**data))
+                dst.commit()
+            copied[model.__tablename__] = len(payloads)
+
+        # Advance PostgreSQL sequences so future inserts never collide with migrated IDs
+        if is_pg:
+            for tbl in SERIAL_TABLES:
+                dst.execute(
+                    text(
+                        f"SELECT setval(pg_get_serial_sequence('{tbl}', 'id'), "
+                        f"COALESCE((SELECT MAX(id) FROM {tbl}), 1), true)"
+                    )
+                )
+            dst.commit()
+
+    src_engine.dispose()
+    dst_engine.dispose()
+    return copied
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Migrate local state.db metadata to PostgreSQL / Google Cloud SQL.")
+    parser.add_argument("--source", default="sqlite:///./state.db", help="Source SQLite SQLAlchemy URL")
+    parser.add_argument("--target", default=None, help="Target PostgreSQL SQLAlchemy URL (defaults to STATE_DB_URL)")
+    args = parser.parse_args()
+
+    target_url = args.target or os.getenv("STATE_DB_URL") or get_settings().state_db_url
+    if not target_url.startswith("postgresql"):
+        raise SystemExit(f"Target STATE_DB_URL must be PostgreSQL, got: {target_url[:30]}...")
+
+    counts = migrate_state(args.source, target_url)
+    print("State migration to PostgreSQL complete:")
+    for tbl, cnt in counts.items():
+        print(f"  {tbl:<22} {cnt} row(s)")
+
+
+if __name__ == "__main__":
+    main()
