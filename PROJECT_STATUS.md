@@ -25,9 +25,9 @@
 | **Live Bulk Migration** | **3,065,024 / 3,065,024 rows (100.0%)** copied (`customers`: 150,000 @ `1,855 r/s`, `features`: 24, `products`: 15,000 @ `922 r/s`, `orders`: 2,900,000) · **0 rejected rows** · **6 transient network errors auto-recovered** · **2 Pause → Resume checkpoint cycles verified** |
 | **Live Data Validation** | **100% PASSED (4 / 4 tables · 0 discrepancies)** across all 6 checks (`schema`, `counts`, `aggregates`, `hashes`, `samples`, `fk_orphans`) in `40m 42s`: `orders` (`2,900,000` @ `1,283.6 r/s`), `customers` (`150,000` @ `4,003.3 r/s`), `products` (`15,000` @ `775.4 r/s`), `features` (`24` @ `68.0 r/s`) |
 | **Live Cutover & Completion** | **State: `COMPLETED`** — All **5 / 5** automated readiness gates `PASS`, all **4 / 4** operator checklist items `Done`, final pre-cutover validation `PASSED` (`0` discrepancies), cutover report finalized |
-| **Control-Plane Metadata DB** | **Neon Serverless PostgreSQL (`$0/month` free tier)** (`neondb`, TLS `sslmode=require`, PgBouncer pooler `prepare_threshold=None`) storing **1,427 live metadata rows** across all 12 ORM tables (also supports local Docker Postgres, Cloud SQL, and Azure Postgres) |
-| **Integrated Live Dashboard** | Samarth v5 light-mode UI fully wired to live FastAPI REST APIs + SSE (`/stream`) across 8 views, expandable 11-stage control plane, live throughput chart, OAuth loopback, and Benchmarks/TCO modal (**0 JS runtime errors** verified in Chrome CDP) |
-| **Automated Test Suite** | **`18 passed`** (`pytest -v`), **0 secret scan hits**, Docker Compose validated |
+| **Control-Plane Metadata DB** | **Neon Serverless PostgreSQL 18.7 (`$0/month` free tier)** (`neondb`, TLS `sslmode=require`, PgBouncer pooler `prepare_threshold=None`) storing **1,427 live metadata rows** across all 12 ORM tables (portable across Neon, Docker Postgres, Azure Postgres, and Cloud SQL) |
+| **Integrated Live Dashboard** | Samarth v5 light-mode UI fully wired to live FastAPI REST APIs + **Neon Realtime Live SQL WebSocket** (5 server-sealed JWE streams + SSE fallback) across 8 views, expandable 11-stage control plane, live throughput chart, OAuth loopback, and Benchmarks/TCO modal (**0 JS runtime errors** verified in Chrome CDP) |
+| **Automated Test Suite** | **`19 passed`** (`pytest -v`), **0 secret scan hits**, Docker Compose validated |
 
 ---
 
@@ -43,7 +43,7 @@
 | **6. Real-Time CDC Replication** | **Complete & Unit Verified** | `app/agents/cdc_agent.py`, `services/cdc_monitor.py`, `api/cdc.py`, `scripts/cdc_sync.py`, `check_mysql_cdc.py`, `test_cdc_demo.py` | MySQL 8.0 ROW binlog (`mysql-replication`) → Cloud Spanner `INSERT`/`UPDATE`/PK-change/`DELETE`, `UNKNOWN_COL` normalization, retries, DLQ isolation, DB + `.cdc_checkpoint.json` checkpointing, non-blocking worker threads, and live readiness API. |
 | **7. Cutover & Rollback** | **Complete & Live Verified (`COMPLETED`)** | `app/agents/cutover.py`, `api/cutover.py`, `docs/runbook.md` | Automated readiness gates (5/5 PASS), 4-item operator checklist (4/4 Done), optional MySQL `read_only=ON` freeze, frozen-boundary validation, baseline Spanner count capture, completion sign-off, and drift-detecting rollback reconciliation report. |
 | **8. Benchmark & Cost Suite** | **Complete & Tested** | `app/services/benchmark.py`, `api/benchmark.py`, `scripts/run_benchmark.py`, `docs/BENCHMARK_AND_COST_REPORT.md` | Extracts real migration KPIs, runs Read/Write/Mixed concurrency benchmarks (TPS + p50/p95/p99), models `1M → 10M → 100M` scalability across Spanner PU tiers, and estimates TCO & downtime avoided. |
-| **9. Control Plane, Worker & Docker** | **Complete & Live Verified** | `app/orchestration/state_machine.py`, `jobs.py`, `worker.py`, `db.py`, `Dockerfile`, `docker-compose.yml`, `scripts/migrate_state_to_postgres.py` | 16-state durable FSM, atomic Postgres `SKIP LOCKED` / SQLite worker claiming, stale heartbeat reclaim, Docker Compose (`postgres` + `api` + `worker` + OAuth loopback `:8085`), **Google Cloud SQL PostgreSQL 16** & Azure Postgres/PgBouncer (`:6432`) ready. |
+| **9. Control Plane, Worker & Docker** | **Complete & Live Verified** | `app/orchestration/state_machine.py`, `jobs.py`, `worker.py`, `db.py`, `services/neon_realtime.py`, `api/realtime.py`, `Dockerfile`, `docker-compose.yml`, `scripts/migrate_state_to_postgres.py` | 16-state durable FSM, atomic Postgres `SKIP LOCKED` / SQLite worker claiming, stale heartbeat reclaim, Docker Compose (`postgres` + `api` + `worker` + OAuth loopback `:8085`), **Neon Serverless PostgreSQL 18.7 + Neon Realtime**, Azure Postgres/PgBouncer (`:6432`), and Cloud SQL ready. |
 
 ---
 
@@ -72,14 +72,14 @@ backend/
 │   ├── orchestration/          # state_machine, jobs
 │   ├── rules/                  # type_mappings.yaml, compatibility_rules.yaml
 │   ├── services/               # connection_store, events, cdc_monitor, benchmark
-│   ├── static/                 # Integrated 8-page light-mode live dashboard (index.html, app.js, control.js, style.css, motion.js, icons.js)
+│   ├── static/                 # Integrated 8-page light-mode live dashboard (index.html, app.js, control.js, style.css, motion.js, icons.js, neon-realtime.bundle.js)
 └── tests/
     ├── conftest.py / fakes.py
     ├── test_schema_agents.py   # 3 tests
     ├── test_end_to_end.py      # 5 tests
     ├── test_cdc_agent.py       # 4 tests
-    ├── test_connections.py     # 3 tests
-    └── test_benchmark.py       # 3 tests  (Total: 18 passed)
+    ├── test_connections.py     # 4 tests
+    └── test_benchmark.py       # 3 tests  (Total: 19 passed)
 ```
 
 ---
@@ -87,4 +87,4 @@ backend/
 ## 5. Optional Follow-Ups
 
 1. **Live CDC Streaming Demo:** Once the source MySQL admin grants `REPLICATION SLAVE, REPLICATION CLIENT` to `'<MYSQL_USER>'@'<CLIENT_HOST>'`, test live `INSERT`/`UPDATE`/`DELETE` streaming from the **CDC replication** tab or `scripts/test_cdc_demo.py` (all other binlog checks — `log_bin=ON`, `ROW`, `FULL`, 30-day retention — are already passing).
-2. **Cloud SQL Cost Optimization:** After demos, you can stop/delete `thales-migration-state` (~$11–$13/mo while running) and switch `STATE_DB_URL` back to `$0/mo` Docker PostgreSQL or free-tier managed Postgres (Neon/Supabase) with zero code changes.
+2. **Merge `backend` → `main`:** Open a PR on GitHub to sync the integrated v5 dashboard, Neon Postgres + Neon Realtime integration, and final `COMPLETED` documentation into `main`.
