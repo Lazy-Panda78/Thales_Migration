@@ -27,5 +27,5 @@ reset:'M4 10a8 8 0 1 1 1 7M4 4v6h6',
 code:'m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16',
 };
 const ic=(name,size=20)=>'<svg aria-hidden="true" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="'+(name==='pause'||name==='more'?3:1.8)+'" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>';
-const mysql='<img class="mysql" src="mysql.webp" alt="" width="46" height="46">';
+const mysql='<img class="mysql" src="/static/mysql.webp" alt="" width="46" height="46">';
 const spanner='<svg width="40" height="40" viewBox="0 0 44 44" fill="none"><path fill="#4285f4" d="M10 3h24l10 19-10 19H10L0 22z"/><path fill="#2463d1" d="M26 10l15 17-7 14h-9l-12-12z"/><ellipse cx="22" cy="14" rx="9" ry="4" fill="white"/><path fill="white" d="M13 17q8.8 5.5 18 0v5q-9 6-18 0zm0 8q9 5.5 18 0v4q-9 7-18 0z"/></svg>';
