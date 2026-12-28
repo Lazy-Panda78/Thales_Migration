@@ -46,3 +46,35 @@ return `<section class="route"><div class="flow"><button data-do="connections">$
 ${btn('switch','','down','','Select migration')}</div>
 <div class="steps">${['Discovery','Assessment','Schema','Bulk load','CDC','Validation','Cutover'].map((s,i)=>`<button data-do="${['page2','page2','ddl','page3','page4','page5','page6'][i]}" class="${i<active?'finished':i===active?'now':''}"><i>${i<active?ic('check',15):i+1}</i>${s}</button>`).join('<span></span>')}</div></section>`
 }
+function rows(){
+let n=m.rows-(m.snapshot?2000:0)
+return sizes.map((size,i)=>{const count=Math.min(n,size);n-=count
+const state=count===size?'Completed':count||i===0||m.rows===sizes.slice(0,i).reduce((a,b)=>a+b,0)?status():'Pending'
+return {name:names[i],count,size,state,rate:['Running','Completed'].includes(state)?rates[i]:0,i}})
+}
+const duration=n=>n<1?'0s':n>=3600?Math.floor(n/3600)+'h '+Math.floor(n%3600/60)+'m':n>60?Math.floor(n/60)+'m '+Math.floor(n%60)+'s':Math.ceil(n)+'s'
+const bar=(percent,cls='')=>`<div class="bar ${cls}"><div style="width:${percent}%"></div></div>`
+const metric=(icon,label,value)=>`<div><small>${ic(icon,16)}${label}</small><strong>${value}</strong></div>`
+function metrics(){
+const tables=rows(),pc=(m.rows*100/total).toFixed(2),rate=tables.find(t=>t.state==='Running')?.rate||0
+let remaining=tables.reduce((res,t)=>res+(t.size-t.count)/rates[t.i],0)
+return `<div class="pair metrics"><section><h2>Overall progress ${btn('progressInfo','','info','','About progress')}</h2>
+<div class="numbers"><strong>${pc}%</strong><span>${fmt(m.rows)} <em>/ ${fmt(total)} rows</em></span></div>${bar(pc)}
+<div class="stats">${metric('table','Tables complete',tables.filter(t=>t.state==='Completed').length+' / 4')}${metric('time','Time remaining',rate||done()?duration(remaining):'—')}${metric('reset','Retries','0')}</div></section>
+<section class="chart"><div class="flex"><h2>Throughput</h2><select aria-label="Chart period" id="range">${opt(['Last 1 min','Last 5 min','Last 15 min'],'Last '+range+' min')}</select></div>
+<div class="numbers"><strong>${fmt(rate)}</strong><em>rows/s</em></div>${graph(rate)}</section></div>`
+}
+function graph(rate){
+let data=[.38,.42,.49,.46,.41,.55,.58,.49,.52,.63,.59,.62,.68,.63,.67,.76,.71,.65,.61,.67,.63,.69,.75,.74,.86,.83,.88,.91,.83,.77,.81,.74,.72,.75,.86,.9,.83,.89,.97,.93,1,.96,.91,.86,.81,.87,.94,.92,1.03,1.07,1.01,1.03,1.09,1.06,1.02]
+if(range===1)data=data.slice(-20);if(range===15)data=[.15,.18,.26,.22,.33,.28,.32,.42,.36,.45,.37,.4,.39,.41,.28,.32,...data]
+let values=data.map(v=>Math.round(v*(rate||935)));values.push(rate)
+if(!m.rows)values.fill(0)
+let max=rate>1200?2400:1200
+const point=(v,i)=>[i*500/(values.length-1),90-90*v/max]
+const pts=values.map(point),path='M'+pts.join(' L')
+return `<div class="plot"><div class="axis"><span>${max===1200?'1.2k':'2.4k'}</span><span>${max/2}</span><span>0</span></div>
+<div class="graph" data-values="${values.join(',')}"><svg width="100%" height="100%" viewBox="0 0 500 90" preserveAspectRatio="none"><defs><linearGradient id="area" x2="0" y2="1"><stop stop-color="#3384ff" stop-opacity=".29"/><stop offset="1" stop-color="#3384ff" stop-opacity=".025"/></linearGradient></defs>
+<path d="M0 0H500M0 45H500M0 90H500" stroke="#d5dfef" stroke-dasharray="4 4" fill="none"/>
+<path d="${path}V90H0Z" fill="url(#area)"/><path d="${path}" fill="none" stroke="#1a73ef" stroke-width="2.5" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/></svg><i style="top:${100-rate/max*100}%"></i><output></output>
+<div class="ticks">${[5,4,3,2,1,0].map(i=>'<span>'+(i===0?'Now':range===1?i*12+'s':i*range/5+'m')+'</span>').join('')}</div></div></div>`
+}
