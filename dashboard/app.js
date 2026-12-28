@@ -203,3 +203,45 @@ case 'approve':if(m.pending){toast('Review the pending schema findings first');b
 case 'dry':if(m.imported){modal('Offline DDL review','<p>Imported text is available for manual review. This preview cannot validate or apply an external SQL file.</p>');break}modal('Deployment dry run','<p>The example DDL matches the captured schema. No database changes are proposed.</p>'+summary([['Captured statements',statements.length],['New statements',0],['Destination',esc(m.target)]])+'<p class="sub">Local comparison against the example DDL only.</p>');break
 case 'stage':{const act=[m.cdc?'Stop replication':'Start replication','Validate row counts',m.cut?'Roll back to MySQL':'Cut over to Spanner'][page-4];modal(act+'?',`<p>This updates the local simulation only.${page===4&&m.cdc?' Stopping replication invalidates previous validation results.':''}</p>`,act,'stage');break}
 }}
+document.addEventListener('click',e=>{let el=e.target.closest('[data-do]');if(el)runClick(el);else if(e.target===$('#modal')&&!e.target.querySelector('form').contains(e.target))closeModal()})
+document.addEventListener('change',e=>{
+const el=e.target
+if(el.id==='filter'){filter=el.value;morph(()=>{$('.tablebox').outerHTML=table();$('#filter').focus({preventScroll:true})},'.tablebox')}
+if(el.id==='range'){range=parseInt(el.value.split(' ')[1]);morph(()=>{$('.metrics').outerHTML=metrics();$('#range').focus({preventScroll:true})},'.metrics')}
+if(el.id==='findFilter'){schemaFilter=el.value;morph(()=>{render();$('#findFilter').focus({preventScroll:true})})}
+})
+document.addEventListener('input',e=>{if(e.target.id==='query')search(e.target.value)})
+document.addEventListener('keydown',e=>{
+if(e.key==='/'&&!$('#modal').open){e.preventDefault();setAction('search')}
+if(e.key==='Escape'&&!$('#modal').open&&document.body.classList.contains('open')){closeDrawer();$('#top [data-do=menu]').focus({preventScroll:true})}
+if(e.key==='Enter'&&e.target.id==='query'){e.preventDefault();$('#results button')?.click()}
+})
+document.addEventListener('pointermove',e=>{
+const el=e.target.closest('.graph')
+if(!el)return
+const list=el.dataset.values.split(','),i=Math.round(Math.min(1,Math.max(0,(e.clientX-el.getBoundingClientRect().left)/el.clientWidth))*(list.length-1)),out=el.querySelector('output')
+out.style.left=Math.min(83,Math.max(17,i*100/(list.length-1)))+'%';out.textContent=fmt(Number(list[i]))+' rows/s'
+})
+$('#modal').addEventListener('submit',e=>{
+e.preventDefault()
+const data=Object.fromEntries(new FormData(e.target))
+let msg=''
+switch(overlay){
+case 'new':case 'edit':{
+if(jobs.some(j=>(overlay==='new'||j!==m)&&j.src===data.src&&j.target===data.target)){e.target.elements.target.setCustomValidity('This migration already exists'); e.target.elements.target.reportValidity();e.target.elements.target.oninput=()=>e.target.elements.target.setCustomValidity('');e.target.elements.src.oninput=()=>e.target.elements.target.setCustomValidity('');return}
+if(overlay==='new'){m={...base,rows:0,logs:[]};jobs.push(m);resetView();page=3}
+Object.assign(m,data,{tls:!!data.tls});if(overlay==='new')advance()
+msg=overlay==='new'?'Started migration preview':'Preview connection saved';break}
+case 'review':m.pending=false;msg='Approved seven warnings';break
+case 'deploy':msg='Simulated deployment of DDL v'+m.version;break
+case 'defaults':Object.assign(m,sampleSource,sampleTarget);msg='Restored captured connection fields';break
+case 'import':if(!data.sqlDraft.trim()){e.target.elements.sqlDraft.value='';e.target.reportValidity();return}m.ddl=data.sqlDraft;m.imported='Local DDL · no SQL executed';m.approved=false;m.version++;schemaTab=1;msg='Imported local draft';break
+case 'both':m={...base,...draft,rows:0,logs:[]};jobs.push(m);resetView();page=3;advance();msg='Saved both connections and started preview';break
+case 'settings':m.workers=+data.workers;m.batch=+data.batch;msg='Load settings updated';break
+case 'reset':Object.assign(m,{rows:0,snapshot:false,paused:false,cdc:false,valid:false,cut:false});resetView();page=3;advance();msg='Sample migration restarted';break
+case 'finish':advance(true);page=3;filter='All tables';break
+case 'stage':if(page===4){m.cdc=!m.cdc;m.valid=false;msg=m.cdc?'CDC replication started':'CDC replication stopped'}else if(page===5){m.valid=rows().every(t=>t.count===t.size);msg='Validation passed'}else{m.cut=!m.cut;msg=m.cut?'Cutover to Spanner complete':'Rolled back to MySQL'}break
+}
+if(msg)log(msg)
+closeModal();closeDrawer();render();toast(msg||'Sample bulk load completed')
+})
