@@ -131,3 +131,44 @@ const ddl=`<section class="stack sqlbox"><div class="flex"><h2>Cloud Spanner DDL
 <pre>${esc(m.ddl)}</pre></section>`
 return tabs+(schemaTab?ddl:report+ddl)
 }
+function captureForms(which){
+const forms=which==='src'?[$('#srcForm')]:which==='dst'?[$('#dstForm')]:[$('#srcForm'),$('#dstForm')]
+if(!forms.every(f=>f.reportValidity()))return null
+return Object.assign({},...forms.map(f=>({...Object.fromEntries(new FormData(f)),...(f.id==='srcForm'?{tls:f.elements.tls.checked}:{})})))
+}
+let draft
+function setupActions(a){
+switch(a){
+case 'fold':foldPlane();break
+case 'stream':modal('Server-sent events','<p>SSE was live in the supplied snapshot. This UI uses local sample updates and has no live event stream.</p>');break
+case 'discover':m.pending=true;schemaFilter='All findings';log('Replayed MySQL discovery · 4 tables and 16 findings');render();toast('Sample discovery complete · 7 warnings to review');break
+case 'review':if(m.pending)modal('Approve seven warnings?','<p>Mark the seven flagged findings as reviewed in this preview. Original recommendations remain available.</p>','Approve findings','review');else toast('All findings are approved');break
+case 'import':modal('Import DDL offline','<p class="sub">Inspect a local SQL file or paste a DDL draft. This replaces only the preview editor. The assessment remains tied to the original snapshot. No SQL is executed.</p><input type="file" id="importFile" accept=".sql,.txt"><textarea name="sqlDraft" aria-label="DDL draft" placeholder="CREATE TABLE …" rows="8" required maxlength="500000"></textarea>','Open draft','import');break
+case 'deploy':if(!m.approved||m.pending){toast('Approve pending findings and DDL first');break}modal('Simulate deployment?',`<p>Preview deployment of v${m.version} to ${esc(m.target)}. Only local history will change. No SQL will run.</p>`,'Simulate deployment','deploy');break
+case 'loadDB':modal('Source databases',`<p>Available in the MySQL snapshot</p>${btn('chooseDB','b2b_software_migration','db','outline')}`);break
+case 'chooseDB':$('#srcForm').elements.src.value=base.src;closeModal();break
+case 'testSrc':case 'testDst':{
+let source=a==='testSrc',v=captureForms(source?'src':'dst');if(!v)break
+let matches=source?v.host===sampleSource.host&&+v.port===3306&&v.src===base.src:v.instance===instance&&v.target===base.target&&v.project===project
+modal(source?'Test MySQL connection':'Test Spanner connection',`<p>${matches?'Endpoint matches the captured '+(source?'MySQL configuration.':'Spanner database. The database reported READY.'):'The endpoint differs from the captured configuration.'}</p><p class="sub">Configuration check only. No credentials were used and no live connection was attempted.</p>`);break}
+case 'saveSrc':case 'saveDst':{
+let src=a==='saveSrc',v=captureForms(src?'src':'dst');if(!v)break
+Object.assign(m,v);log((src?'Source':'Target')+' saved in preview')
+let other=captureUnvalidated(src?'dst':'src');render();restoreForm(src?'dst':'src',other);toast('Preview configuration saved');break}
+case 'both':draft=captureForms();if(draft)modal('Start preview migration?',`<p>Use ${esc(draft.src)} and ${esc(draft.target)} in a new simulation with the four sample tables. The current run will remain in the migration selector.</p>`,'Start preview','both');break
+case 'defaults':modal('Reset connection fields?','<p>This restores the captured UI values. The server’s .env file is unavailable in this preview.</p>','Restore snapshot','defaults');break
+case 'signin':modal('Google sign-in','<p>The original control plane uses Google OAuth to fill the refresh token. Authentication and token collection are disabled in this local simulation.</p>');break
+case 'checkpoints':toggleCheckpoints();break
+case 'startLoad':if(done())toast('Bulk load complete. Use Reset & restart to run again.');else if(m.paused||!m.rows)setAction('pause');else toast('Bulk load is already running in preview');break
+}}
+function captureUnvalidated(id){const f=$('#'+id+'Form');return {...Object.fromEntries(new FormData(f)),...(id==='src'?{tls:f.elements.tls.checked}:{})}}
+function restoreForm(id,data){const f=$('#'+id+'Form');for(const [k,v] of Object.entries(data)){const input=f.elements[k];if(input)input[k==='tls'?'checked':'value']=v}$('#authFields').hidden=$('#authMode').value==='Google sign-in'}
+document.addEventListener('change',async e=>{
+if(e.target.id==='authMode')$('#authFields').hidden=e.target.value==='Google sign-in'
+if(e.target.id==='importFile'){
+const file=e.target.files[0],area=$('textarea[name="sqlDraft"]')
+if(!file)return
+if(file.size>500000){e.target.value='';area.setCustomValidity('Choose a file under 500 KB.');area.reportValidity();area.oninput=()=>area.setCustomValidity('');return}
+area.value=await file.text();area.setCustomValidity('')
+}})
+document.addEventListener('submit',e=>{if(['srcForm','dstForm'].includes(e.target.id)){e.preventDefault();setAction(e.target.id==='srcForm'?'saveSrc':'saveDst')}})
