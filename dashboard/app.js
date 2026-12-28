@@ -78,3 +78,19 @@ return `<div class="plot"><div class="axis"><span>${max===1200?'1.2k':'2.4k'}</s
 <path d="${path}V90H0Z" fill="url(#area)"/><path d="${path}" fill="none" stroke="#1a73ef" stroke-width="2.5" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/></svg><i style="top:${100-rate/max*100}%"></i><output></output>
 <div class="ticks">${[5,4,3,2,1,0].map(i=>'<span>'+(i===0?'Now':range===1?i*12+'s':i*range/5+'m')+'</span>').join('')}</div></div></div>`
 }
+function detail(t){
+let workers=Math.min(m.workers,t.size<100?1:m.workers)
+let checkpoints=Array.from({length:workers},(_,i)=>{
+const first=Math.floor(t.size*i/workers),last=Math.floor(t.size*(i+1)/workers),progress=t.count===t.size?last-first:Math.min(last-first,Math.floor((t.count+workers-1-i)/workers))
+return `<div><b>P${i}</b> · ${progress===last-first?'Completed':t.state}<small>Last PK &nbsp; ${progress?fmt(m.snapshot&&t.i===3&&workers===4?[73000,793000,1517000,2245000][i]:first+progress):'—'}</small></div>`
+}).join('')
+return `<tr class="expanded" id="details-${t.i}" ${expanded.has(t.i)?"":"inert"}><td colspan="7"><div class="reveal"><div class="clip"><div class="partitionBody"><div class="flex"><b>Partition checkpoints</b><span>${workers} partition${workers>1?'s':''} · 0 retries · 0 rejected · ETA ${t.rate?(t.count===t.size?'0':m.snapshot?'2804.2':((t.size-t.count)/t.rate).toFixed(1))+'s':'—'}</span></div><div class="partitions">${checkpoints}</div></div></div></div></td></tr>`
+}
+function table(){
+const data=rows().filter(t=>filter==='All tables'||t.state===filter)
+return `<section class="tablebox"><div class="flex sectiontitle"><h2>Table progress <span class="count">${data.length}</span></h2><div class="actions">
+<label class="filter">${ic('filter',18)}<select aria-label="Filter tables" id="filter">${opt(['All tables','Running','Completed','Paused','Pending','Ready'],filter)}</select></label>
+${btn('settings','<span>Load settings</span>','tune','outline','Load settings')}${btn('csv','','download','','Export CSV')}</div></div>
+<div class="scroll"><table class="progress"><thead><tr><th>Table name</th><th>Status</th><th>Progress</th><th>Rows migrated</th><th>Rows/s</th><th>ETA</th><th></th></tr></thead><tbody>
+${data.map(t=>{let p=t.count/t.size*100,open=expanded.has(t.i);return `<tr data-do="expand${t.i}"><td><span class="name">${ic('table',17)}${t.name}</span></td><td>${badge(t.state)}</td><td><div class="percent">${bar(p,t.state)}${p===100||!p?p:p.toFixed(2)}%</div></td><td>${fmt(t.count)} <em>/ ${fmt(t.size)}</em></td><td>${t.rate?fmt(t.rate):'—'}</td><td>${t.rate?duration((t.size-t.count)/t.rate):'—'}</td><td><button type="button" class="icon checkpointToggle" data-do="expand${t.i}" aria-label="Toggle ${t.name} checkpoints" aria-expanded="${open}" aria-controls="details-${t.i}">${ic('chevron',19)}</button></td></tr>${detail(t)}`}).join('')||'<tr><td colspan="7">No tables match this status.</td></tr>'}</tbody></table></div></section>`
+}
