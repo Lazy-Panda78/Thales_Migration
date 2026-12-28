@@ -61,9 +61,27 @@ SERIAL_TABLES = [
 ]
 
 
-def migrate_state(sqlite_url: str, pg_url: str, batch_size: int = 500) -> dict[str, int]:
-    src_engine = create_engine(sqlite_url, connect_args={"check_same_thread": False})
-    dst_engine = create_engine(pg_url, pool_pre_ping=True)
+def _normalize_pg(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
+def _make_engine(url: str):
+    url = _normalize_pg(url)
+    if url.startswith("sqlite"):
+        return create_engine(url, connect_args={"check_same_thread": False})
+    kwargs: dict = {"pool_pre_ping": True}
+    if "pooler." in url or "neon.tech" in url or ":6432/" in url:
+        kwargs["connect_args"] = {"prepare_threshold": None}
+    return create_engine(url, **kwargs)
+
+
+def migrate_state(source_url: str, pg_url: str, batch_size: int = 500) -> dict[str, int]:
+    src_engine = _make_engine(source_url)
+    dst_engine = _make_engine(pg_url)
 
     # Create all 12 tables on target PostgreSQL
     Base.metadata.create_all(dst_engine)
