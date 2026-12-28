@@ -1,0 +1,34 @@
+# Oracle Cloud Always Free Reverse Proxy (Automatic Let's Encrypt HTTPS)
+#
+# Set SITE_DOMAIN in backend/.env:
+#   - Custom domain:               SITE_DOMAIN=migrate.yourdomain.com
+#   - Free zero-signup HTTPS DNS:  SITE_DOMAIN=<YOUR_OCI_PUBLIC_IP>.sslip.io
+#   - Plain HTTP fallback:         SITE_DOMAIN=:80
+
+{$SITE_DOMAIN::80} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Optional: Protect the entire dashboard with browser Basic Auth.
+	# Generate a bcrypt hash on your OCI VM:
+	#   docker run --rm caddy:2-alpine caddy hash-password --plaintext 'YourStrongPassword'
+	# Then uncomment below:
+	# basic_auth /* {
+	# 	admin <PASTE_BCRYPT_HASH_HERE>
+	# }
+
+	reverse_proxy api:8000 {
+		# Disable response buffering so SSE streams (/api/migrations/*/events) flush immediately
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

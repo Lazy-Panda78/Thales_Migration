@@ -1,0 +1,78 @@
+# ==============================================================================
+# Oracle Cloud Always Free (ARM64 / AMD64) + Neon Serverless PostgreSQL Stack
+#
+# Runs ONLY:
+#   1) api   - FastAPI Control Plane + Live Dashboard (EXECUTION_MODE=inline)
+#   2) caddy - Automatic Let's Encrypt HTTPS Reverse Proxy (ports 80/443)
+#
+# Why NO local postgres or separate worker container here:
+#   - State store + saved connections + Neon Realtime already run on Neon ($0/mo).
+#   - Running EXECUTION_MODE=inline avoids the 1-second worker polling loop so
+#     Neon scales to zero automatically when idle and stays 100% in Free Tier.
+#   - OCI VM stays awake 24/7 with 12-24 GB RAM for long bulk/validation/CDC jobs.
+#
+# Usage:
+#   docker compose -f docker-compose.oracle.yml up -d --build
+# ==============================================================================
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: thales-migration-api
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-prod}
+      EXECUTION_MODE: ${EXECUTION_MODE:-inline}
+      PORT: "8000"
+    ports:
+      # Localhost-only binding for on-VM / CI health probes (public traffic enters via Caddy)
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - app_data:/app/data
+    healthcheck:
+      # /health does NOT query PostgreSQL, so Neon still scales to zero when idle
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: thales-caddy
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SITE_DOMAIN: ${SITE_DOMAIN:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  app_data:
+  caddy_data:
+  caddy_config:

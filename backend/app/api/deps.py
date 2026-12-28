@@ -18,9 +18,9 @@ def get_actor(x_actor: str | None = Header(default=None)) -> str:
 
 def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
     expected = get_settings().api_key
-    if expected is None:
+    if expected is None or not expected.get_secret_value().strip():
         return
-    if not x_api_key or not secrets.compare_digest(x_api_key, expected.get_secret_value()):
+    if not x_api_key or not secrets.compare_digest(x_api_key, expected.get_secret_value().strip()):
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
 
 

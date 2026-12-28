@@ -163,3 +163,60 @@ def test_neon_realtime_sealing_and_secret_hygiene(env):
     assert fake_secret not in sealed["capability"]
 
 
+def test_health_and_api_key_guard(env, monkeypatch):
+    from app.config import get_settings
+
+    c = env["client"]
+
+    # /health always responds cleanly without requiring DB mutations
+    h = c.get("/health")
+    assert h.status_code == 200
+    assert h.json()["status"] == "ok"
+    assert h.json()["execution_mode"] == "inline"
+
+    # Empty API_KEY="" in .env must NOT lock out mutating endpoints
+    monkeypatch.setenv("API_KEY", "")
+    get_settings.cache_clear()
+    r_empty = c.put("/api/connections/source", json={"host": "10.0.0.1"})
+    assert r_empty.status_code == 200
+
+    # Non-empty API_KEY must require matching X-API-Key header
+    monkeypatch.setenv("API_KEY", "top-secret-deploy-key")
+    get_settings.cache_clear()
+    assert c.put("/api/connections/source", json={"host": "10.0.0.2"}).status_code == 401
+    assert c.put(
+        "/api/connections/source",
+        json={"host": "10.0.0.2"},
+        headers={"X-API-Key": "wrong-key"},
+    ).status_code == 401
+    assert c.put(
+        "/api/connections/source",
+        json={"host": "10.0.0.2"},
+        headers={"X-API-Key": "top-secret-deploy-key"},
+    ).status_code == 200
+
+    # Cleanup
+    monkeypatch.delenv("API_KEY", raising=False)
+    get_settings.cache_clear()
+
+
+def test_oauth_callback_url_uses_public_host_behind_https_proxy(env):
+    c = env["client"]
+    resp = c.post(
+        "/api/connections/target/oauth/start",
+        json={
+            "project": "demo-proj",
+            "instance": "demo-inst",
+            "database": "demo-db",
+            "oauth_client_id": "client-123.apps.googleusercontent.com",
+            "oauth_client_secret": "client-secret-xyz",
+        },
+        headers={"Host": "migrate.example.com"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["redirect_uri"].endswith("/api/connections/target/oauth/callback")
+    assert "migrate.example.com" in body["redirect_uri"]
+    assert "localhost:8085" not in body["redirect_uri"]
+
+
