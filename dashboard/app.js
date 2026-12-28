@@ -103,3 +103,11 @@ const findingTypes=[
 ['Warning','Case-insensitive key','Check for case variants before switching to binary string comparison.'],
 ['Supported','Large table','Use parallel primary key partitions and checkpoints.']]
 const findings=[['customers.customer_id',0],['customers.created_at',1],['customers.updated_at',1],['customers.customer_code',2],['customers.contact_email',2],['features.created_at',1],['features.updated_at',1],['features.feature_code',2],['orders',3],['orders.order_id',0],['orders.order_date',1],['orders.updated_at',1],['orders.order_number',2],['products.created_at',1],['products.updated_at',1],['products.sku',2]]
+function stage(){
+const list=[['Bulk load',done()],['CDC replication',m.cdc],['Data validation',m.valid],['Cutover',m.cut]]
+const title=['Change data capture','Row count validation','Traffic destination'][page-4]
+const active=list[page-3][1],ok=list[page-4][1]
+const content=[m.cdc?'Heartbeat received · replication lag 0s':'No heartbeat. Start replication after the bulk load finishes.',m.valid?'Source and target counts match across all four tables.':'Compare source and target row counts after replication starts.',m.cut?'The preview now routes traffic to Spanner. Roll back to return to MySQL.':'MySQL is serving traffic. Complete validation before switching to Spanner.'][page-4]
+const action=[m.cdc?'Stop CDC':'Start CDC','Run validation',m.cut?'Roll back':'Simulate cutover'][page-4]
+return `<div class="pair"><section class="stack"><h2>${title} ${badge(active?page===4?'Running':'Completed':ok?'Ready':'Pending')}</h2><p>${content}</p>${!ok?btn('page'+(page-1),'View '+list[page-4][0].toLowerCase(),icons[page-1],'outline'):m.cut&&page!==6?btn('page6','View cutover','branch','outline'):btn('stage',action,'','primary')}</section><section><h2>Readiness</h2>${summary(list.map(([label,value])=>[label,badge(value?'Completed':'Pending')]))}</section></div>${page===5?panel('Row counts',grid(['Table','Source','Target','Difference'],rows().map(t=>[t.name,fmt(t.size),fmt(t.count),fmt(t.size-t.count)]))):''}`
+}
