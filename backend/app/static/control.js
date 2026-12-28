@@ -122,8 +122,9 @@ function controlPlane() {
     ? `${esc(mig.source_database)} → ${esc(mig.target_instance)}/${esc(mig.target_database)}`
     : 'Configure connections and start a migration'
 
-  const sseCls = appState.sseConnected ? 'stream live' : 'stream warn'
-  const sseText = appState.sseConnected ? 'SSE · Live' : 'Polling · 2s'
+  const rtMode = appState.realtimeMode
+  const sseCls = (rtMode === 'neon' || appState.sseConnected) ? 'stream live' : 'stream warn'
+  const sseText = rtMode === 'neon' ? 'Neon Realtime · Live' : (appState.sseConnected ? 'SSE · Live' : 'Polling · 2s')
   const canPause = Boolean(mig && !isPaused && !isDone)
   const canResume = Boolean(mig && (isPaused || isFailed))
 

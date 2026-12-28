@@ -135,6 +135,7 @@ def test_integrated_dashboard_assets_served(env):
     assert "/static/control.js" in root.text
     for asset in (
         "/static/style.css",
+        "/static/neon-realtime.bundle.js",
         "/static/icons.js",
         "/static/motion.js",
         "/static/control.js",
@@ -147,4 +148,18 @@ def test_integrated_dashboard_assets_served(env):
     ):
         resp = c.get(asset)
         assert resp.status_code == 200 and len(resp.content) > 0, f"Missing static asset: {asset}"
+
+
+def test_neon_realtime_sealing_and_secret_hygiene(env):
+    import base64
+    from app.services.neon_realtime import seal_live_query
+
+    fake_secret = "nrt_live_1" + base64.urlsafe_b64encode(b"\x11" * 32).rstrip(b"=").decode("ascii")
+    sealed = seal_live_query("SELECT id, state FROM migrations WHERE id = $1", [(25, "mig123")], secret=fake_secret, database="neondb")
+    parts = sealed["capability"].split(".")
+    assert len(parts) == 5 and parts[1] == ""
+    assert len(sealed["queryFingerprint"]) == 64
+    assert sealed["expiresAt"] > sealed["issuedAt"]
+    assert fake_secret not in sealed["capability"]
+
 

@@ -73,20 +73,39 @@ def _build_migration_snapshot(db: Session, mig: Migration) -> dict[str, Any]:
         100.0 if progress and all(p.status == "completed" for p in progress) else 0.0
     )
 
+    # Fetch lightweight artifact metadata in ONE query (avoid transferring large JSONB contents over WAN)
+    art_meta_rows = list(
+        db.execute(
+            select(
+                Artifact.kind,
+                Artifact.version,
+                Artifact.status,
+                Artifact.checksum,
+                Artifact.approved_by,
+                Artifact.created_at,
+            )
+            .where(Artifact.migration_id == mig.id)
+            .order_by(Artifact.version.desc())
+        )
+    )
     artifacts_summary: dict[str, Any] = {}
-    for kind in ("schema_inventory", "compatibility_report", "ddl", "schema_deployment", "bulk_summary", "cdc_summary", "validation_report", "cutover_plan", "cutover_report", "rollback_report"):
-        art = latest_artifact(db, mig.id, kind)
-        if art:
+    want_kinds = {
+        "schema_inventory", "compatibility_report", "ddl", "schema_deployment",
+        "bulk_summary", "cdc_summary", "validation_report", "cutover_plan",
+        "cutover_report", "rollback_report",
+    }
+    for kind, version, status, checksum, approved_by, created_at in art_meta_rows:
+        if kind in want_kinds and kind not in artifacts_summary:
             artifacts_summary[kind] = {
-                "version": art.version,
-                "status": art.status,
-                "checksum": art.checksum,
-                "approved_by": art.approved_by,
-                "created_at": art.created_at.isoformat() if art.created_at else None,
+                "version": version,
+                "status": status,
+                "checksum": checksum,
+                "approved_by": approved_by,
+                "created_at": created_at.isoformat() if created_at else None,
             }
 
     cdc = get_cdc_status(db, mig.id, history_limit=20)
-    val_art = latest_artifact(db, mig.id, "validation_report")
+    val_art = latest_artifact(db, mig.id, "validation_report") if "validation_report" in artifacts_summary else None
 
     return {
         "id": mig.id,

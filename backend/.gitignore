@@ -12,3 +12,6 @@ __pycache__/
 secrets/
 client_secret*.json
 .cdc_checkpoint.json*
+.neon
+.neon/
+.neon

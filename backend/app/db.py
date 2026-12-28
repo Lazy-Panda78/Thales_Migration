@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
 from typing import Iterator
 
 from sqlalchemy import create_engine, event
@@ -22,7 +23,18 @@ _SessionLocal: sessionmaker | None = None
 
 def init_engine(url: str | None = None) -> Engine:
     global _engine, _SessionLocal
-    url = url or get_settings().state_db_url
+    if url is None:
+        cfg_url = get_settings().state_db_url
+        # Support Neon / PaaS standard DATABASE_URL when STATE_DB_URL is not explicitly overridden
+        if cfg_url == "sqlite:///./state.db" and os.getenv("DATABASE_URL"):
+            url = os.environ["DATABASE_URL"]
+        else:
+            url = cfg_url
+    # Auto-normalize standard Neon/Cloud Postgres URLs (postgresql:// or postgres://) to psycopg v3
+    if url.startswith("postgres://"):
+        url = "postgresql+psycopg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://") :]
     kwargs: dict = {"pool_pre_ping": True}
     is_sqlite = url.startswith("sqlite")
     if is_sqlite:
@@ -30,9 +42,9 @@ def init_engine(url: str | None = None) -> Engine:
         if ":memory:" in url or url in ("sqlite://", "sqlite:///"):
             kwargs["poolclass"] = StaticPool
     else:
-        kwargs.update(pool_size=10, max_overflow=20, pool_recycle=1800)
-        if url.startswith("postgresql+psycopg") and ("pooler." in url or "pgbouncer=true" in url or ":6432/" in url):
-            # PgBouncer (Azure Postgres Flexible Server / Supabase / Neon): server-side prepared statements are not safe.
+        kwargs.update(pool_size=5, max_overflow=10, pool_recycle=300)
+        if url.startswith("postgresql+psycopg") and ("pooler." in url or "neon.tech" in url or "pgbouncer=true" in url or ":6432/" in url):
+            # PgBouncer / Neon pooler: server-side prepared statements are not safe.
             kwargs["connect_args"] = {"prepare_threshold": None}
             url = url.replace("&pgbouncer=true", "").replace("?pgbouncer=true", "")
     _engine = create_engine(url, **kwargs)

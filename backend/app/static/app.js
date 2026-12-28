@@ -60,6 +60,8 @@ const appState = {
   audit: [],
   metrics: [],
   sseConnected: false,
+  realtimeMode: 'polling', // 'neon' | 'sse' | 'polling'
+  realtimeUrl: null,
   lastSync: null,
   draftAuthMode: null,
   lastSrcTest: null,
@@ -84,6 +86,8 @@ let schemaFilter = 'All findings'
 let schemaTab = 0
 let renderedPage = -1
 let sseSource = null
+let rtClient = null
+let rtCleanups = []
 let pollTimer = null
 let deferredRender = false
 
@@ -170,7 +174,7 @@ function shell() {
     <button aria-label="Search migrations" class="search" data-do="search">${ic('search', 21)}<span>Search migrations, tables, and actions</span><kbd>/</kbd></button>
     <div class="actions">${btn('docs', '<span>API docs</span>', 'book', 'ghost docs')}${btn('alerts', '', 'bell', unread ? 'dot' : '', 'Notifications')}${btn('profile', 'OP', '', 'avatar', 'Operator & system status')}</div>`
   $('aside').innerHTML = `<div class="eyebrow">Migration</div>${pages.map((p, i) => (i === 7 ? '<hr>' : '') + btn('page' + i, p, pageIcons[i], page === i ? 'active' : '')).join('')}
-    <div class="bottom">${btn('benchmark', 'Benchmarks & TCO', 'tune')}${btn('settings', 'Load settings', 'gear')}${btn('help', 'Help & docs', 'help')}<hr>${btn('stream', appState.sseConnected ? 'SSE · Live' : 'Live backend', 'info', 'preview')}</div>`
+    <div class="bottom">${btn('benchmark', 'Benchmarks & TCO', 'tune')}${btn('settings', 'Load settings', 'gear')}${btn('help', 'Help & docs', 'help')}<hr>${btn('stream', appState.realtimeMode === 'neon' ? 'Neon Realtime' : (appState.sseConnected ? 'SSE · Live' : 'Live backend'), 'info', 'preview')}</div>`
   $('#top [data-do="menu"]').setAttribute('aria-controls', 'navigation')
   updateMenu()
 }
@@ -379,7 +383,7 @@ function render(force = false) {
     ${pageBodies[page]()}
     <footer>
       ${ic('time', 16)}
-      <span>${esc(syncLabel)} · ${appState.sseConnected ? 'SSE Live' : 'Polling'} · ${esc(store.backend || 'sqlite')} (${esc(store.execution_mode || 'worker')})</span>
+      <span>${esc(syncLabel)} · ${appState.realtimeMode === 'neon' ? 'Neon Realtime WebSocket' : (appState.sseConnected ? 'SSE Live' : 'Polling')} · ${esc(store.backend || 'sqlite')} (${esc(store.execution_mode || 'worker')})</span>
       ${btn('benchmark', 'Benchmarks & TCO', 'tune')}
     </footer>
   </div>`
@@ -447,8 +451,8 @@ async function loadMigrations(selectId = null) {
   const want = selectId || appState.activeId || appState.migrations[0]?.id || null
   appState.activeId = want
   if (want) {
-    await refreshActiveMigration(true)
     connectSSE(want)
+    await refreshActiveMigration(true)
   } else {
     appState.snapshot = null
     render(true)
@@ -524,47 +528,208 @@ async function refreshActiveMigration(force = false) {
   }
 }
 
-function connectSSE(migrationId) {
+function closeRealtime() {
+  for (const fn of rtCleanups) {
+    try { fn() } catch {}
+  }
+  rtCleanups = []
+  if (rtClient) {
+    try { rtClient.close() } catch {}
+    rtClient = null
+  }
   if (sseSource) {
     sseSource.close()
     sseSource = null
   }
   appState.sseConnected = false
-  if (!migrationId) return
-  try {
-    sseSource = new EventSource(`/api/migrations/${migrationId}/stream?interval=2`)
-    sseSource.onopen = () => {
-      appState.sseConnected = true
-      const p = $('aside .preview')
-      if (p) p.innerHTML = ic('info', 17) + 'SSE · Live'
+  appState.realtimeMode = 'polling'
+}
+
+function renewSealedBeforeExpiry(sub, initialSealed, fetchNext) {
+  let timer = null
+  let stopped = false
+  function schedule(ms) {
+    clearTimeout(timer)
+    if (!stopped) timer = setTimeout(tick, ms)
+  }
+  function scheduleFor(expMs) {
+    schedule(Math.max(1000, expMs - Date.now() - 10000))
+  }
+  async function tick() {
+    let next
+    try { next = await fetchNext() } catch { schedule(2000); return }
+    scheduleFor(next.expiresAt)
+    sub.renew(next).catch(() => { stopped = true; clearTimeout(timer) })
+  }
+  scheduleFor(initialSealed.expiresAt)
+  return () => { stopped = true; clearTimeout(timer) }
+}
+
+function applyNeonBulkRows(rows) {
+  if (!Array.isArray(rows) || !appState.snapshot) return
+  const mapped = rows.map(r => {
+    const total = Number(r.total_rows || 0)
+    const copied = Number(r.rows_copied || 0)
+    const pct = total > 0 ? Math.round((copied / total) * 10000) / 100 : (r.status === 'completed' ? 100 : 0)
+    return {
+      table: r.table_name,
+      load_order: Number(r.load_order || 0),
+      status: r.status,
+      total_rows: total,
+      rows_copied: copied,
+      pct,
+      batches: Number(r.batches_committed || 0),
+      batches_committed: Number(r.batches_committed || 0),
+      retries: Number(r.retries || 0),
+      rejected: Number(r.rejected_rows || 0),
+      rejected_rows: Number(r.rejected_rows || 0),
+      rows_per_sec: Number(r.rows_per_sec || 0),
+      eta_seconds: r.eta_seconds != null ? Number(r.eta_seconds) : null,
+      last_error: r.last_error || null,
+      checkpoints: appState.bulkStatus?.tables?.find(t => t.table === r.table_name)?.checkpoints || [],
     }
-    sseSource.addEventListener('update', ev => {
-      try {
-        const msg = JSON.parse(ev.data)
-        if (msg.snapshot) {
-          appState.snapshot = msg.snapshot
-          appState.cdc = msg.snapshot.cdc
-          appState.lastSync = Date.now()
-          appState.sseConnected = true
-        }
-        if (Array.isArray(msg.new_logs) && msg.new_logs.length) {
-          const seen = new Set(appState.logs.map(l => l.id))
-          for (const item of msg.new_logs) {
-            if (!seen.has(item.id)) appState.logs.push(item)
-          }
-          if (appState.logs.length > 300) appState.logs = appState.logs.slice(-300)
-        }
-        render()
-      } catch (e) {
-        console.warn('SSE parse error', e)
+  })
+  const totalRows = mapped.reduce((s, t) => s + t.total_rows, 0)
+  const copiedRows = mapped.reduce((s, t) => s + t.rows_copied, 0)
+  const pct = totalRows > 0 ? Math.round((copiedRows / totalRows) * 10000) / 100 : 0
+  const summaryObj = {
+    tables_total: mapped.length,
+    tables_completed: mapped.filter(t => t.status === 'completed').length,
+    total_rows: totalRows,
+    rows_copied: copiedRows,
+    percent_complete: pct,
+    total_retries: mapped.reduce((s, t) => s + t.retries, 0),
+    total_rejected: mapped.reduce((s, t) => s + t.rejected, 0),
+    tables: mapped,
+  }
+  appState.snapshot.bulk = summaryObj
+  if (appState.bulkStatus) appState.bulkStatus = { ...appState.bulkStatus, ...summaryObj }
+}
+
+async function connectNeonRealtime(migrationId) {
+  if (!window.NeonRealtime?.createRealtimeClient) return false
+  let cfg
+  try {
+    cfg = await api(`/api/migrations/${migrationId}/realtime/config`)
+  } catch {
+    return false
+  }
+  if (!cfg?.enabled || !cfg.url) return false
+
+  appState.realtimeUrl = cfg.url
+  const client = window.NeonRealtime.createRealtimeClient({ url: cfg.url })
+  rtClient = client
+
+  const sealStream = stream => api(`/api/migrations/${migrationId}/realtime/seal`, { method: 'POST', body: { stream } })
+  const streams = ['migration', 'bulk', 'jobs', 'logs', 'state_history']
+  const sealedMap = {}
+  try {
+    const sealedList = await Promise.all(streams.map(s => sealStream(s)))
+    streams.forEach((s, idx) => { sealedMap[s] = sealedList[idx] })
+  } catch {
+    closeRealtime()
+    return false
+  }
+
+  for (const s of streams) {
+    const sub = client.subscribe(sealedMap[s])
+    const stopRenew = renewSealedBeforeExpiry(sub, sealedMap[s], () => sealStream(s))
+    rtCleanups.push(stopRenew, () => sub.unsubscribe())
+
+    sub.onChange(snap => {
+      if (snap.status === 'live') {
+        appState.realtimeMode = 'neon'
+        appState.sseConnected = true
+        appState.lastSync = Date.now()
+        const p = $('aside .preview')
+        if (p) p.innerHTML = ic('info', 17) + 'Neon Realtime'
+      } else if (snap.status === 'error') {
+        console.warn('Neon Realtime stream error on', s, snap.error)
+        return
       }
+      if (!Array.isArray(snap.data) || !appState.snapshot) return
+
+      if (s === 'migration' && snap.data[0]) {
+        const row = snap.data[0]
+        const prevState = appState.snapshot.state
+        appState.snapshot.state = row.state
+        appState.snapshot.paused_from_state = row.paused_from_state
+        appState.snapshot.updated_at = row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at
+        if (prevState !== row.state) refreshActiveMigration(false)
+      } else if (s === 'bulk') {
+        applyNeonBulkRows(snap.data)
+      } else if (s === 'jobs') {
+        appState.snapshot.jobs = snap.data.map(j => ({
+          ...j,
+          created_at: j.created_at instanceof Date ? j.created_at.toISOString() : j.created_at,
+          started_at: j.started_at instanceof Date ? j.started_at.toISOString() : j.started_at,
+          finished_at: j.finished_at instanceof Date ? j.finished_at.toISOString() : j.finished_at,
+        }))
+      } else if (s === 'logs') {
+        appState.logs = [...snap.data].reverse().map(l => ({
+          id: Number(l.id),
+          level: l.level,
+          source: l.source,
+          message: l.message,
+          at: l.created_at instanceof Date ? l.created_at.toISOString() : l.created_at,
+        }))
+      } else if (s === 'state_history') {
+        appState.snapshot.state_history = [...snap.data].reverse().map(h => ({
+          from: h.from_state,
+          to: h.to_state,
+          actor: h.actor,
+          reason: h.reason,
+          at: h.created_at instanceof Date ? h.created_at.toISOString() : h.created_at,
+        }))
+      }
+      render()
     })
-    sseSource.onerror = () => {
+  }
+  return true
+}
+
+function connectSSE(migrationId) {
+  closeRealtime()
+  if (!migrationId) return
+  connectNeonRealtime(migrationId).then(usingNeon => {
+    if (usingNeon) return
+    try {
+      sseSource = new EventSource(`/api/migrations/${migrationId}/stream?interval=2`)
+      sseSource.onopen = () => {
+        appState.sseConnected = true
+        appState.realtimeMode = 'sse'
+        const p = $('aside .preview')
+        if (p) p.innerHTML = ic('info', 17) + 'SSE · Live'
+      }
+      sseSource.addEventListener('update', ev => {
+        try {
+          const msg = JSON.parse(ev.data)
+          if (msg.snapshot) {
+            appState.snapshot = msg.snapshot
+            appState.cdc = msg.snapshot.cdc
+            appState.lastSync = Date.now()
+            appState.sseConnected = true
+            appState.realtimeMode = 'sse'
+          }
+          if (Array.isArray(msg.new_logs) && msg.new_logs.length) {
+            const seen = new Set(appState.logs.map(l => l.id))
+            for (const item of msg.new_logs) {
+              if (!seen.has(item.id)) appState.logs.push(item)
+            }
+            if (appState.logs.length > 300) appState.logs = appState.logs.slice(-300)
+          }
+          render()
+        } catch (e) {
+          console.warn('SSE parse error', e)
+        }
+      })
+      sseSource.onerror = () => {
+        appState.sseConnected = false
+      }
+    } catch {
       appState.sseConnected = false
     }
-  } catch {
-    appState.sseConnected = false
-  }
+  })
 }
 
 function startAuxPoller() {
@@ -707,7 +872,12 @@ async function setAction(a, el = null) {
         toast('Synced with FastAPI control plane')
         break
       case 'stream':
-        modal('Live SSE Event Stream', `<p>Status: <b>${appState.sseConnected ? 'Connected (SSE Live)' : 'Polling fallback (2s)'}</b></p><p class="sub">Streaming live migration snapshots and structured logs from <code>/api/migrations/${esc(id || '{id}')}/stream</code>.</p>`)
+        modal(
+          appState.realtimeMode === 'neon' ? 'Neon Realtime Live SQL Stream' : 'Live SSE Event Stream',
+          appState.realtimeMode === 'neon'
+            ? `<p>Status: <b>Connected — Neon Realtime WebSocket (Live SQL)</b></p><p class="sub">Subscribed directly to 5 server-sealed live Postgres queries (<code>migration</code>, <code>bulk</code>, <code>jobs</code>, <code>logs</code>, <code>state_history</code>) over <code>${esc(appState.realtimeUrl || '')}</code> with automatic 60s JWE capability renewal.</p>`
+            : `<p>Status: <b>${appState.sseConnected ? 'Connected (SSE Live)' : 'Polling fallback (2s)'}</b></p><p class="sub">Streaming live migration snapshots and structured logs from <code>/api/migrations/${esc(id || '{id}')}/stream</code>.</p>`
+        )
         break
       case 'project': {
         const t = appState.connInfo?.target || {}
@@ -1200,10 +1370,7 @@ document.addEventListener('pointermove', e => {
 })
 
 window.addEventListener('beforeunload', () => {
-  if (sseSource) {
-    sseSource.close()
-    sseSource = null
-  }
+  closeRealtime()
 })
 
 window.addEventListener('message', async ev => {
