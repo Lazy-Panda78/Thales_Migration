@@ -238,3 +238,39 @@ dialog[open]::backdrop{opacity:1}
 @media(prefers-reduced-motion:reduce){
  *,*::before,*::after,dialog::backdrop{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 }
+/* The shell stays in the viewport, including when its height is limited. */
+#top,aside{overscroll-behavior:none}
+#top{flex-wrap:nowrap}
+#top .actions{flex-wrap:nowrap}
+#top .brand,#top .actions,#top .project{flex-shrink:0}
+#top button:active,aside button:active{scale:1}
+aside button{flex-shrink:0}
+aside .bottom{grid-auto-rows:max-content}
+@media(max-height:750px){
+ aside{padding-block:10px;gap:2px}
+ aside button{height:clamp(30px,calc((100dvh - 210px)/11),43px);min-height:0}
+ aside .eyebrow{padding-block:3px 7px}
+ aside hr,.bottom hr{margin-block:6px}
+ aside .bottom{padding-top:6px}
+}
+@media(max-height:555px){
+ aside{padding-block:6px;gap:1px}
+ aside .eyebrow,aside hr{display:none}
+ aside button{height:clamp(24px,calc((100dvh - var(--top) - 32px)/11),39px);font-size:.84rem}
+ aside button svg{width:17px;height:17px}
+ aside .bottom{padding-top:3px;gap:1px}
+}
+@media(max-height:374px) and (min-width:991px){
+ aside button{height:calc((100dvh - var(--top) - 28px)/11);font-size:.78rem}
+ aside button svg{height:14px;width:14px}
+}
+@media(max-height:465px) and (max-width:990px){
+ aside,body.open aside,body.collapse aside{display:grid;width:min(420px,100%);grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(6,minmax(0,1fr));align-content:start;gap:3px;padding:8px}
+ aside .bottom{display:contents}
+ aside button{height:100%;max-height:44px;gap:8px;white-space:normal;text-align:left;padding:0 8px}
+}
+@media(max-width:410px){
+ #top .actions{gap:0}
+ #top .brand{padding-left:3px}
+ #top .search{min-width:22px}
+}

@@ -111,3 +111,20 @@ const content=[m.cdc?'Heartbeat received · replication lag 0s':'No heartbeat. S
 const action=[m.cdc?'Stop CDC':'Start CDC','Run validation',m.cut?'Roll back':'Simulate cutover'][page-4]
 return `<div class="pair"><section class="stack"><h2>${title} ${badge(active?page===4?'Running':'Completed':ok?'Ready':'Pending')}</h2><p>${content}</p>${!ok?btn('page'+(page-1),'View '+list[page-4][0].toLowerCase(),icons[page-1],'outline'):m.cut&&page!==6?btn('page6','View cutover','branch','outline'):btn('stage',action,'','primary')}</section><section><h2>Readiness</h2>${summary(list.map(([label,value])=>[label,badge(value?'Completed':'Pending')]))}</section></div>${page===5?panel('Row counts',grid(['Table','Source','Target','Difference'],rows().map(t=>[t.name,fmt(t.size),fmt(t.count),fmt(t.size-t.count)]))):''}`
 }
+function render(){
+ const changed=renderedPage!==page
+ const top=changed?0:pane.scrollTop
+ if(changed){
+   const previous=$('aside [aria-current="page"]')
+   previous?.removeAttribute('aria-current')
+   previous?.classList.remove('active')
+   const next=$('aside [data-do="page'+page+'"]')
+   next.classList.add('active')
+   next.setAttribute('aria-current','page')
+   renderedPage=page
+ }
+const action=done()?btn('settings','Load settings','tune','outline'):btn('pause',m.paused?'Resume':m.rows?'Pause':'Start',m.paused||!m.rows?'play':'pause','outline')
+view.innerHTML=`<div class="wrap"><div class="flex heading"><h1>${pages[page]}${page===3||page===0?badge(status()):''}</h1><div class="actions">${btn('refresh','','refresh','','Refresh preview')}${!done()||page===3?action:''}${btn('new','New migration','plus','primary')}</div></div>${route()}${controlPlane()}${[overview,connections,schema,()=>metrics()+table()+bulkTools(),stage,stage,stage,()=>recent()+logs()][page]()}<footer>${ic('time',16)}${clock?'Preview updated at '+new Date(clock).toLocaleTimeString('en-GB'):'Snapshot · 27 Dec 2026'}${m.snapshot&&[0,3].includes(page)?btn('progressInfo','2,000-row snapshot difference','info'):btn('preview','About this preview','info')}</footer></div>`
+pane.scrollTo({top,behavior:'instant'})
+ document.title=pages[page]+' · Thales'
+}
