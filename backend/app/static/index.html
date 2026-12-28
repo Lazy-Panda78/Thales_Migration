@@ -1,0 +1,1129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Thales × GLA — MySQL → Cloud Spanner Migration Control Plane</title>
+  <style>
+    :root {
+      --bg: #0b1020; --panel: #131a2e; --panel-2: #19233d; --border: #263354;
+      --text: #e6edf7; --muted: #93a4c3; --accent: #3b82f6; --accent-2: #6366f1;
+      --ok: #10b981; --warn: #f59e0b; --err: #ef4444; --info: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 14px 22px; background: var(--panel); border-bottom: 1px solid var(--border); gap: 16px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+    .brand span { font-size: 12px; color: var(--muted); }
+    .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    select, input, textarea { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; font-size: 13px; }
+    button { background: var(--accent); color: #fff; border: none; border-radius: 6px; padding: 7px 13px; font-size: 13px; font-weight: 600; cursor: pointer; transition: opacity .15s; }
+    button:hover { opacity: .9; }
+    button.sec { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); }
+    button.ok { background: var(--ok); }
+    button.warn { background: var(--warn); color: #111; }
+    button.err { background: var(--err); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .3px; }
+    .b-ok { background: rgba(16,185,129,.18); color: #34d399; border: 1px solid rgba(16,185,129,.4); }
+    .b-warn { background: rgba(245,158,11,.18); color: #fbbf24; border: 1px solid rgba(245,158,11,.4); }
+    .b-err { background: rgba(239,68,68,.18); color: #f87171; border: 1px solid rgba(239,68,68,.4); }
+    .b-info { background: rgba(56,189,248,.18); color: #38bdf8; border: 1px solid rgba(56,189,248,.4); }
+    .b-muted { background: rgba(147,164,195,.12); color: var(--muted); border: 1px solid var(--border); }
+    main { max-width: 1440px; margin: 0 auto; padding: 18px 22px 48px; }
+    .pipeline { display: flex; gap: 6px; overflow-x: auto; padding: 10px 0 14px; }
+    .stage { padding: 6px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; background: var(--panel); border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+    .stage.active { background: rgba(59,130,246,.22); border-color: var(--accent); color: #fff; }
+    .stage.done { background: rgba(16,185,129,.16); border-color: rgba(16,185,129,.5); color: #34d399; }
+    .stage.hold { background: rgba(239,68,68,.2); border-color: var(--err); color: #f87171; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+    .kpi .label { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+    .kpi .val { font-size: 22px; font-weight: 700; }
+    .kpi .sub { color: var(--muted); font-size: 11px; margin-top: 4px; }
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 16px; overflow-x: auto; }
+    .tab { padding: 9px 14px; cursor: pointer; font-weight: 600; color: var(--muted); border-bottom: 2px solid transparent; white-space: nowrap; }
+    .tab.active { color: #fff; border-bottom-color: var(--accent); }
+    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    .panel h3 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .4px; }
+    .bar-bg { background: var(--panel-2); border-radius: 999px; height: 9px; overflow: hidden; width: 100%; min-width: 90px; }
+    .bar-fill { background: linear-gradient(90deg, var(--accent), var(--ok)); height: 100%; transition: width .3s; }
+    pre { background: #070b16; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; max-height: 420px; font-size: 12px; line-height: 1.5; color: #cbd5e1; margin: 0; }
+    .log-box { background: #070b16; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; max-height: 360px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+    .log-row { padding: 3px 0; border-bottom: 1px dashed rgba(38,51,84,.4); }
+    .log-ERROR { color: #f87171; } .log-WARNING { color: #fbbf24; } .log-INFO { color: #cbd5e1; }
+    .row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .toast { position: fixed; bottom: 18px; right: 18px; background: var(--panel-2); border: 1px solid var(--accent); padding: 10px 16px; border-radius: 8px; box-shadow: 0 8px 30px rgba(0,0,0,.5); z-index: 999; display: none; max-width: 440px; }
+    .hidden { display: none !important; }
+    .muted { color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+    .chk-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+    .spark { width: 100%; height: 64px; background: #070b16; border: 1px solid var(--border); border-radius: 6px; }
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.65); display: flex; align-items: center; justify-content: center; z-index: 100; }
+    .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 20px; width: 460px; max-width: 94vw; }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .field input, .field textarea, .field select { width: 100%; }
+    .form-row { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; }
+    .form-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .conn-result { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #070b16; border: 1px solid var(--border); font-size: 12px; }
+    .conn-result.ok { border-color: rgba(16,185,129,.55); }
+    .conn-result.err { border-color: rgba(239,68,68,.55); }
+    .hint { font-size: 11px; color: var(--muted); margin-top: 4px; }
+  </style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div>
+      <h1>Thales Enterprise DB Migration Control Plane</h1>
+      <span>MySQL → Google Cloud Spanner · Rule-Based Agent Orchestrator</span>
+    </div>
+  </div>
+  <div class="controls">
+    <span id="sse-dot" class="badge b-muted">SSE: idle</span>
+    <select id="mig-select" onchange="selectMigration(this.value)"></select>
+    <button onclick="openCreateModal()">+ New Migration</button>
+    <button class="sec" onclick="window.open('/docs','_blank')">API Docs</button>
+  </div>
+</header>
+
+<main>
+  <!-- State machine pipeline -->
+  <div id="pipeline" class="pipeline"></div>
+
+  <!-- Top KPI strip -->
+  <div class="kpi-grid">
+    <div class="kpi"><div class="label">Current Stage</div><div class="val" id="kpi-state">—</div><div class="sub" id="kpi-mig-meta">Select or create a migration</div></div>
+    <div class="kpi"><div class="label">Bulk Progress</div><div class="val" id="kpi-bulk">0%</div><div class="sub" id="kpi-bulk-sub">0 / 0 rows</div></div>
+    <div class="kpi"><div class="label">CDC Status & Lag</div><div class="val" id="kpi-cdc">No Data</div><div class="sub" id="kpi-cdc-sub">MySQL binlog → Spanner</div></div>
+    <div class="kpi"><div class="label">Validation</div><div class="val" id="kpi-val">Pending</div><div class="sub" id="kpi-val-sub">Counts · Aggregates · Hashes</div></div>
+    <div class="kpi"><div class="label">Controls</div>
+      <div class="row-actions" style="margin-top:6px">
+        <button class="warn" onclick="pauseMig()">Pause</button>
+        <button class="ok" onclick="resumeMig()">Resume</button>
+        <button class="sec" onclick="refreshAll()">Refresh</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Navigation tabs -->
+  <div class="tabs">
+    <div class="tab active" data-tab="overview" onclick="switchTab('overview')">Overview & Connections</div>
+    <div class="tab" data-tab="schema" onclick="switchTab('schema')">1-2. Schema & DDL</div>
+    <div class="tab" data-tab="bulk" onclick="switchTab('bulk')">3. Bulk & Checkpoints</div>
+    <div class="tab" data-tab="validation" onclick="switchTab('validation')">4. Data Validation</div>
+    <div class="tab" data-tab="cdc" onclick="switchTab('cdc')">5. CDC Replication</div>
+    <div class="tab" data-tab="cutover" onclick="switchTab('cutover')">6. Cutover & Rollback</div>
+    <div class="tab" data-tab="logs" onclick="switchTab('logs')">Logs & Audit</div>
+  </div>
+
+  <!-- TAB: OVERVIEW -->
+  <section id="tab-overview">
+    <div class="grid-2">
+      <!-- Source: MySQL Workbench Card -->
+      <div class="panel">
+        <h3>
+          Source: MySQL Workbench
+          <span id="src-origin-badge" class="badge b-muted">env</span>
+        </h3>
+        <div class="form-row">
+          <div class="field"><label>Hostname / IP</label><input id="src-host" placeholder="localhost or remote IP" /></div>
+          <div class="field"><label>Port</label><input id="src-port" type="number" value="3306" /></div>
+        </div>
+        <div class="form-row-2">
+          <div class="field"><label>Username</label><input id="src-user" placeholder="root" /></div>
+          <div class="field"><label>Password</label><input id="src-pass" type="password" placeholder="Enter MySQL password" /></div>
+        </div>
+        <div class="field">
+          <label>Database / Schema</label>
+          <div style="display:flex;gap:8px">
+            <input id="src-db" list="src-db-list" placeholder="e.g. my_source_db" style="flex:1" />
+            <datalist id="src-db-list"></datalist>
+            <button class="sec" type="button" onclick="loadSourceDatabases()">Load DBs</button>
+          </div>
+        </div>
+        <div class="form-row-2" style="align-items:center">
+          <div class="field" style="margin-bottom:6px">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input id="src-ssl" type="checkbox" style="width:auto" /> Enable SSL / TLS (for shared/cloud MySQL)
+            </label>
+          </div>
+          <div class="field" style="margin-bottom:6px"><input id="src-ssl-ca" placeholder="Optional SSL CA path" /></div>
+        </div>
+        <div class="hint" style="margin-bottom:12px">Tip: In MySQL Workbench, right-click your connection tile → <b>Edit Connection</b> to view Hostname, Port, Username &amp; SSL settings.</div>
+        <div class="row-actions">
+          <button class="sec" type="button" onclick="testConn('source')">Test MySQL Connection</button>
+          <button type="button" onclick="saveSourceConn()">Save Source</button>
+        </div>
+        <div id="src-test-result" class="conn-result hidden"></div>
+      </div>
+
+      <!-- Target: Google Cloud Spanner Card -->
+      <div class="panel">
+        <h3>
+          Target: Google Cloud Spanner
+          <span id="tgt-origin-badge" class="badge b-muted">env</span>
+        </h3>
+        <div class="field"><label>GCP Project ID</label><input id="tgt-project" placeholder="e.g. your-gcp-project-id" /></div>
+        <div class="form-row-2">
+          <div class="field"><label>Spanner Instance ID</label><input id="tgt-instance" placeholder="e.g. your-spanner-instance" /></div>
+          <div class="field"><label>Spanner Database ID</label><input id="tgt-db" placeholder="e.g. your-spanner-db" /></div>
+        </div>
+        <div class="field">
+          <label>Authentication Mode</label>
+          <select id="tgt-auth-mode" onchange="toggleSpannerAuthFields()">
+            <option value="adc">Application Default Credentials (gcloud auth application-default login)</option>
+            <option value="oauth_manual">Manual OAuth Fields (Client ID, Secret &amp; Refresh Token — No JSON)</option>
+            <option value="service_account_json">Credentials JSON (Upload or Paste Service Account / OAuth JSON)</option>
+            <option value="credentials_file">Credentials File Path (Server / Docker)</option>
+            <option value="emulator">Local Spanner Emulator</option>
+          </select>
+        </div>
+        <div id="tgt-oauth-manual-box" class="hidden">
+          <div class="field"><label>OAuth Client ID</label><input id="tgt-oauth-cid" placeholder="xxxx.apps.googleusercontent.com" /></div>
+          <div class="form-row-2">
+            <div class="field"><label>OAuth Client Secret</label><input id="tgt-oauth-csec" type="password" placeholder="GOCSPX-..." /></div>
+            <div class="field"><label>OAuth Refresh Token (or click Sign in below)</label><input id="tgt-oauth-rtok" type="password" placeholder="1//... (auto-filled by Sign in)" /></div>
+          </div>
+          <div class="row-actions" style="margin-bottom:8px">
+            <button class="ok" type="button" onclick="signInWithGoogle()">Sign in with Google (Auto-Fill Token)</button>
+          </div>
+        </div>
+        <div id="tgt-sa-json-box" class="field hidden">
+          <label>Service Account JSON <span id="tgt-sa-saved" class="muted"></span></label>
+          <input type="file" accept=".json,application/json" onchange="handleSaFileUpload(this)" style="margin-bottom:6px" />
+          <textarea id="tgt-sa-json" rows="3" placeholder='Paste GCP service account JSON or choose .json file above...'></textarea>
+        </div>
+        <div id="tgt-cred-path-box" class="field hidden">
+          <label>Credentials File Path</label>
+          <input id="tgt-cred-path" placeholder="/secrets/gcp-key.json" />
+        </div>
+        <div id="tgt-emulator-box" class="field hidden">
+          <label>Spanner Emulator Host</label>
+          <div style="display:flex;gap:8px">
+            <input id="tgt-emulator" placeholder="localhost:9010" style="flex:1" />
+            <button class="sec" type="button" onclick="initEmulatorDb()">Init Emulator DB</button>
+          </div>
+        </div>
+        <div class="row-actions" style="margin-top:10px">
+          <button class="sec" type="button" onclick="testConn('target')">Test Spanner Connection</button>
+          <button type="button" onclick="saveTargetConn()">Save Target</button>
+        </div>
+        <div id="tgt-test-result" class="conn-result hidden"></div>
+      </div>
+    </div>
+
+    <!-- Quick Start Bar -->
+    <div class="panel" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
+      <div id="conn-info" class="mono muted">Loading active connections...</div>
+      <div class="row-actions">
+        <button class="ok" type="button" onclick="saveBothAndStartMigration()">Save Both &amp; Start Migration →</button>
+        <button class="sec" type="button" onclick="resetConns()">Reset to .env Defaults</button>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <h3>Recent Jobs</h3>
+        <table><thead><tr><th>Type</th><th>Status</th><th>Worker</th><th>Finished</th></tr></thead><tbody id="jobs-tbody"></tbody></table>
+      </div>
+      <div class="panel">
+        <h3>State Machine History</h3>
+        <table><thead><tr><th>Time</th><th>From</th><th>To</th><th>Actor</th><th>Reason</th></tr></thead><tbody id="history-tbody"></tbody></table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB: SCHEMA & DDL -->
+  <section id="tab-schema" class="hidden">
+    <div class="panel">
+      <h3>Schema Discovery & Assessment
+        <span class="row-actions">
+          <button onclick="discoverSchema(false)">Discover from MySQL</button>
+          <button class="sec" onclick="toggleDdlImport()">Import DDL Offline</button>
+          <button class="ok" onclick="approveFindings()">Approve Pending Findings</button>
+        </span>
+      </h3>
+      <div id="ddl-import-box" class="hidden" style="margin-bottom:12px">
+        <textarea id="ddl-import-text" rows="6" style="width:100%" placeholder="Paste MySQL CREATE TABLE statements here for offline assessment..."></textarea>
+        <div style="margin-top:6px"><button onclick="discoverSchema(true)">Parse & Assess Pasted DDL</button></div>
+      </div>
+      <div id="schema-summary" class="muted" style="margin-bottom:10px">No schema discovered yet.</div>
+      <table><thead><tr><th>ID</th><th>Class</th><th>Object</th><th>Rule</th><th>Details & Recommendation</th><th>Approval</th></tr></thead><tbody id="findings-tbody"></tbody></table>
+    </div>
+
+    <div class="panel">
+      <h3>Cloud Spanner DDL (GoogleSQL)
+        <span class="row-actions">
+          <button onclick="generateDDL()">Generate DDL</button>
+          <button class="ok" onclick="approveDDL()">Approve DDL</button>
+          <label title="Deploy tables first and build secondary indexes automatically after bulk load (2-4x faster bulk speed)"><input type="checkbox" id="ddl-defer-idx"> Fast Bulk (Defer Indexes)</label>
+          <button class="sec" onclick="deployDDL(true)">Dry-Run Deploy</button>
+          <button class="warn" onclick="deployDDL(false)">Deploy to Spanner</button>
+          <button class="sec" onclick="downloadDDL()">Download .sql</button>
+        </span>
+      </h3>
+      <div id="ddl-meta" class="muted" style="margin-bottom:8px"></div>
+      <pre id="ddl-code">-- Generate DDL to preview GoogleSQL output</pre>
+    </div>
+  </section>
+
+  <!-- TAB: BULK -->
+  <section id="tab-bulk" class="hidden">
+    <div class="panel">
+      <h3>Bulk Data Migration (Pipelined Prefetch + Parallel Keyset Checkpoints) <span id="bulk-live-ts" class="badge b-muted">live: —</span>
+        <span class="row-actions">
+          <label class="muted">Commit:<input id="bulk-batch" type="number" value="2000" style="width:78px;margin-left:4px" title="Spanner commit batch size (auto-capped by 80k mutations)" /></label>
+          <label class="muted">Fetch:<input id="bulk-fetch" type="number" value="5000" style="width:78px;margin-left:4px" title="MySQL fetch chunk size per query" /></label>
+          <label class="muted">Workers:<input id="bulk-workers" type="number" value="6" style="width:58px;margin-left:4px" title="Parallel worker threads" /></label>
+          <label class="muted">Parts:<input id="bulk-parts" type="number" value="8" style="width:58px;margin-left:4px" title="Keyset partitions per table" /></label>
+          <button onclick="startBulk(false)">Start / Resume Bulk Load</button>
+          <button class="sec" onclick="startBulk(true)">Reset & Restart</button>
+        </span>
+      </h3>
+      <div class="bar-bg" style="height:14px;margin-bottom:12px"><div id="bulk-overall-bar" class="bar-fill" style="width:0%"></div></div>
+      <table>
+        <thead><tr><th>Table</th><th>Status</th><th>Progress</th><th>Rows</th><th>Rows/s</th><th>ETA</th><th>Retries</th><th>Rejected</th><th>Checkpoints (Last PK)</th></tr></thead>
+        <tbody id="bulk-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB: VALIDATION -->
+  <section id="tab-validation" class="hidden">
+    <div class="panel">
+      <h3>Multi-Level Data Validation <span id="val-live-ts" class="badge b-muted">idle</span>
+        <span class="row-actions">
+          <label><input type="checkbox" class="vchk" value="schema" checked> Schema</label>
+          <label><input type="checkbox" class="vchk" value="counts" checked> Counts</label>
+          <label><input type="checkbox" class="vchk" value="aggregates" checked> Aggregates (SUM/MIN/MAX)</label>
+          <label><input type="checkbox" class="vchk" value="hashes" checked> Hashes</label>
+          <label><input type="checkbox" class="vchk" value="samples" checked> Samples</label>
+          <label><input type="checkbox" class="vchk" value="fk_orphans" checked> FK Orphans</label>
+          <button id="val-run-btn" onclick="runValidation()">Run Validation</button>
+        </span>
+      </h3>
+      <div id="val-progress-box" class="hidden" style="margin-bottom:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:10px;flex-wrap:wrap">
+          <div id="val-progress-label" class="mono">Starting validation...</div>
+          <div id="val-progress-pct" class="mono"><b>0%</b></div>
+        </div>
+        <div class="bar-bg" style="height:14px;margin-bottom:10px"><div id="val-overall-bar" class="bar-fill" style="width:0%"></div></div>
+        <table>
+          <thead><tr><th>Table</th><th>Status</th><th>Progress</th><th>Active Check</th><th>Rows Hashed</th><th>Speed</th></tr></thead>
+          <tbody id="val-progress-tbody"></tbody>
+        </table>
+      </div>
+      <div id="val-summary" class="muted" style="margin-bottom:12px">No validation run yet.</div>
+      <table>
+        <thead><tr><th>Table</th><th>Overall</th><th>Row Counts</th><th>Aggregates</th><th>Hash Checksum</th><th>Samples</th><th>FK Orphans</th></tr></thead>
+        <tbody id="val-tbody"></tbody>
+      </table>
+      <details style="margin-top:14px"><summary class="muted" style="cursor:pointer">Full Validation JSON Report (Aggregates & Checksums)</summary><pre id="val-json" style="margin-top:8px">{}</pre></details>
+    </div>
+  </section>
+
+  <!-- TAB: CDC -->
+  <section id="tab-cdc" class="hidden">
+    <div class="panel">
+      <h3>Real-Time CDC Pipeline (MySQL Binlog → Cloud Spanner)
+        <span class="row-actions">
+          <label><input type="checkbox" id="cdc-from-current"> From Current</label>
+          <label><input type="checkbox" id="cdc-dry-run"> Dry Run</label>
+          <button class="ok" onclick="startCDC()">Start CDC</button>
+          <button class="err" onclick="stopCDC()">Stop CDC</button>
+          <button class="sec" onclick="checkCDCReadiness()">Check MySQL Binlog</button>
+          <button class="sec" onclick="sendDemoHeartbeat()">Send Sample Heartbeat</button>
+          <button class="sec" onclick="loadCDC()">Refresh</button>
+        </span>
+      </h3>
+      <div id="cdc-job-banner" class="muted" style="margin-bottom:10px"></div>
+      <div class="kpi-grid" id="cdc-kpis"></div>
+      <div style="margin-bottom:12px">
+        <div class="muted" style="font-size:12px;margin-bottom:4px">CDC Lag Trend (seconds)</div>
+        <svg id="cdc-spark" class="spark" viewBox="0 0 600 64" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="grid-2">
+        <div>
+          <div class="muted" style="margin-bottom:6px;font-weight:600">Binlog / Offset & Checkpoint</div>
+          <pre id="cdc-checkpoint">{}</pre>
+        </div>
+        <div>
+          <div class="muted" style="margin-bottom:6px;font-weight:600">Per-Table CDC Counters (INS / UPD / DEL)</div>
+          <pre id="cdc-tables">{}</pre>
+        </div>
+      </div>
+    </div>
+    <div class="panel">
+      <h3>MySQL Binlog Readiness Check <button class="sec" onclick="checkCDCReadiness()">Re-Check</button></h3>
+      <div id="cdc-readiness" class="muted">Click "Check MySQL Binlog" to inspect MySQL log_bin, binlog_format, binlog_row_image, GTID, and active binlog position.</div>
+    </div>
+  </section>
+
+  <!-- TAB: CUTOVER -->
+  <section id="tab-cutover" class="hidden">
+    <div class="grid-2">
+      <div class="panel">
+        <h3>Automated Readiness Gates <button class="sec" onclick="loadReadiness()">Re-Evaluate</button></h3>
+        <div id="auto-gates"></div>
+      </div>
+      <div class="panel">
+        <h3>Operator Cutover Checklist</h3>
+        <div id="manual-gates"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h3>Cutover & Rollback Actions
+        <span class="row-actions">
+          <label><input type="checkbox" id="co-freeze"> Freeze MySQL (read_only=ON)</label>
+          <button class="ok" onclick="approveCutover()">Execute Cutover</button>
+          <button onclick="completeCutover()">Mark Completed</button>
+          <button class="err" onclick="rollbackCutover()">Execute Rollback</button>
+        </span>
+      </h3>
+      <div id="co-policy" class="muted" style="margin-bottom:10px"></div>
+      <pre id="co-reports">{}</pre>
+    </div>
+  </section>
+
+  <!-- TAB: LOGS -->
+  <section id="tab-logs" class="hidden">
+    <div class="grid-2">
+      <div class="panel">
+        <h3>Live Structured Logs</h3>
+        <div id="log-box" class="log-box"></div>
+      </div>
+      <div class="panel">
+        <h3>Operator Audit Trail</h3>
+        <table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Details</th></tr></thead><tbody id="audit-tbody"></tbody></table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Create Migration Modal -->
+<div id="create-modal" class="modal-bg hidden">
+  <div class="modal">
+    <h3 style="margin-top:0">New Migration Job</h3>
+    <div class="field"><label>Migration Name</label><input id="cm-name" value="thales-mysql-to-spanner" /></div>
+    <div class="field"><label>Source MySQL Database (blank = .env default)</label><input id="cm-src" placeholder="e.g. thales" /></div>
+    <div class="field"><label>Target Spanner Instance (blank = saved / .env default)</label><input id="cm-inst" placeholder="e.g. your-spanner-instance" /></div>
+    <div class="field"><label>Target Spanner Database (blank = .env default)</label><input id="cm-tgt" placeholder="e.g. thales" /></div>
+    <div class="row-actions" style="justify-content:flex-end">
+      <button class="sec" onclick="closeCreateModal()">Cancel</button>
+      <button onclick="createMigration()">Create</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const STAGES = [
+  'CREATED','SCHEMA_DISCOVERED','COMPATIBILITY_ASSESSED','DDL_REVIEWED','TARGET_SCHEMA_READY',
+  'BULK_MIGRATION_RUNNING','BULK_MIGRATION_COMPLETE','CDC_RUNNING','VALIDATION_RUNNING',
+  'CUTOVER_READY','CUTOVER_IN_PROGRESS','COMPLETED'
+];
+let currentMigId = null;
+let sse = null;
+let lastSnap = null;
+let livePollTimer = null;
+
+function toast(msg, isErr=false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? 'var(--err)' : 'var(--ok)';
+  el.style.display = 'block';
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.style.display = 'none', 4500);
+}
+
+async function api(path, opts={}) {
+  const res = await fetch(path, {
+    cache: 'no-store',
+    headers: {'Content-Type':'application/json', 'X-Actor':'dashboard-operator', ...(opts.headers||{})},
+    ...opts
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = text; }
+  if (!res.ok) throw new Error((data && data.detail) || res.statusText || text);
+  return data;
+}
+
+function badge(text, cls='muted') { return `<span class="badge b-${cls}">${text}</span>`; }
+function fmtNum(n) { return n == null ? '—' : Number(n).toLocaleString(); }
+
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('main > section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + name));
+  if (name === 'schema') loadSchemaTab();
+  if (name === 'bulk') loadBulkTab();
+  if (name === 'validation') loadValidationTab();
+  if (name === 'cdc') loadCDC();
+  if (name === 'cutover') loadReadiness();
+  if (name === 'logs') loadLogsAudit();
+}
+
+async function init() {
+  await loadConnectionInfo();
+  await loadMigrations();
+  const qTab = new URLSearchParams(window.location.search).get('tab');
+  if (qTab && document.getElementById('tab-' + qTab)) switchTab(qTab);
+}
+
+async function loadConnectionInfo() {
+  try {
+    const info = await api('/api/connections/info');
+    const s = info.source || {};
+    const t = info.target || {};
+    document.getElementById('conn-info').innerHTML =
+      `Active Source: <b>${s.dsn || '—'}</b> (TLS: ${s.tls ? 'ON' : 'OFF'})<br>` +
+      `Active Target: <b>${t.path || '—'}</b> (Auth: ${t.auth_mode || 'adc'})<br>` +
+      `State Store: <b>${info.state_store.backend}</b> · Mode: <b>${info.state_store.execution_mode}</b>`;
+
+    document.getElementById('src-host').value = s.host || '';
+    document.getElementById('src-port').value = s.port || 3306;
+    document.getElementById('src-user').value = s.user || '';
+    document.getElementById('src-pass').value = '';
+    document.getElementById('src-pass').placeholder = s.has_password ? '•••••• (saved — leave blank to keep)' : 'Enter MySQL password';
+    document.getElementById('src-db').value = s.database || '';
+    document.getElementById('src-ssl').checked = !!s.ssl_enabled;
+    document.getElementById('src-ssl-ca').value = s.ssl_ca || '';
+    const sb = document.getElementById('src-origin-badge');
+    sb.textContent = s.origin === 'ui_saved' ? 'saved in UI' : '.env default';
+    sb.className = 'badge ' + (s.origin === 'ui_saved' ? 'b-info' : 'b-muted');
+
+    document.getElementById('tgt-project').value = t.project || '';
+    document.getElementById('tgt-instance').value = t.instance || '';
+    document.getElementById('tgt-db').value = t.database || '';
+    document.getElementById('tgt-auth-mode').value = t.auth_mode || 'adc';
+    document.getElementById('tgt-cred-path').value = t.credentials_path || '';
+    document.getElementById('tgt-emulator').value = t.emulator_host || '';
+    document.getElementById('tgt-sa-json').value = '';
+    document.getElementById('tgt-oauth-cid').value = t.oauth_client_id || '';
+    document.getElementById('tgt-oauth-csec').value = '';
+    document.getElementById('tgt-oauth-csec').placeholder = t.has_oauth_secret ? '•••••• (saved — leave blank to keep)' : 'GOCSPX-...';
+    document.getElementById('tgt-oauth-rtok').value = '';
+    document.getElementById('tgt-oauth-rtok').placeholder = t.has_oauth_refresh_token ? '•••••• (saved — leave blank to keep)' : '1//...';
+    document.getElementById('tgt-sa-saved').textContent = t.has_credentials_json
+      ? `(saved: ${t.service_account_email || 'service account'} — leave blank to keep)`
+      : '';
+    const tb = document.getElementById('tgt-origin-badge');
+    tb.textContent = t.origin === 'ui_saved' ? 'saved in UI' : '.env default';
+    tb.className = 'badge ' + (t.origin === 'ui_saved' ? 'b-info' : 'b-muted');
+    toggleSpannerAuthFields();
+  } catch (e) { toast(e.message, true); }
+}
+
+function toggleSpannerAuthFields() {
+  const mode = document.getElementById('tgt-auth-mode').value;
+  document.getElementById('tgt-oauth-manual-box').classList.toggle('hidden', mode !== 'oauth_manual');
+  document.getElementById('tgt-sa-json-box').classList.toggle('hidden', mode !== 'service_account_json');
+  document.getElementById('tgt-cred-path-box').classList.toggle('hidden', mode !== 'credentials_file');
+  document.getElementById('tgt-emulator-box').classList.toggle('hidden', mode !== 'emulator');
+}
+
+function handleSaFileUpload(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const text = String(reader.result || '');
+    document.getElementById('tgt-sa-json').value = text;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed.project_id && !document.getElementById('tgt-project').value.trim()) {
+        document.getElementById('tgt-project').value = parsed.project_id;
+      }
+      toast(`Loaded service account key (${parsed.client_email || file.name})`);
+    } catch {
+      toast('Selected file is not valid JSON', true);
+    }
+  };
+  reader.readAsText(file);
+}
+
+function collectSourcePayload() {
+  const p = {
+    host: document.getElementById('src-host').value.trim(),
+    port: Number(document.getElementById('src-port').value) || 3306,
+    user: document.getElementById('src-user').value.trim(),
+    database: document.getElementById('src-db').value.trim(),
+    ssl_enabled: document.getElementById('src-ssl').checked,
+    ssl_ca: document.getElementById('src-ssl-ca').value.trim(),
+  };
+  const pass = document.getElementById('src-pass').value;
+  if (pass) p.password = pass;
+  return p;
+}
+
+function collectTargetPayload() {
+  const mode = document.getElementById('tgt-auth-mode').value;
+  const p = {
+    project: document.getElementById('tgt-project').value.trim(),
+    instance: document.getElementById('tgt-instance').value.trim(),
+    database: document.getElementById('tgt-db').value.trim(),
+    auth_mode: mode,
+    credentials_path: document.getElementById('tgt-cred-path').value.trim(),
+    emulator_host: document.getElementById('tgt-emulator').value.trim(),
+  };
+  const sa = document.getElementById('tgt-sa-json').value.trim();
+  if (sa) p.credentials_json = sa;
+  const ocid = document.getElementById('tgt-oauth-cid').value.trim();
+  const ocsec = document.getElementById('tgt-oauth-csec').value.trim();
+  const ortok = document.getElementById('tgt-oauth-rtok').value.trim();
+  if (ocid) p.oauth_client_id = ocid;
+  if (ocsec) p.oauth_client_secret = ocsec;
+  if (ortok) p.oauth_refresh_token = ortok;
+  return p;
+}
+
+async function saveSourceConn() {
+  try {
+    await api('/api/connections/source', {method:'PUT', body:JSON.stringify(collectSourcePayload())});
+    toast('Saved MySQL Workbench source connection');
+    await loadConnectionInfo();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveTargetConn() {
+  try {
+    await api('/api/connections/target', {method:'PUT', body:JSON.stringify(collectTargetPayload())});
+    toast('Saved Cloud Spanner target connection');
+    await loadConnectionInfo();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function signInWithGoogle() {
+  try {
+    const payload = collectTargetPayload();
+    const r = await api('/api/connections/target/oauth/start', {method:'POST', body:JSON.stringify(payload)});
+    window.open(r.auth_url, 'google_spanner_oauth', 'width=540,height=680');
+    toast('Opened Google sign-in window — complete login to auto-save Refresh Token');
+  } catch (e) { toast(e.message, true); }
+}
+
+window.addEventListener('message', async (ev) => {
+  if (ev.data && ev.data.type === 'spanner-oauth-done') {
+    toast('Google OAuth authorized & Refresh Token saved!');
+    await loadConnectionInfo();
+    await testConn('target');
+  }
+});
+
+async function loadSourceDatabases() {
+  const box = document.getElementById('src-test-result');
+  box.className = 'conn-result';
+  box.textContent = 'Connecting to MySQL to list databases...';
+  try {
+    const r = await api('/api/connections/source/databases', {method:'POST', body:JSON.stringify(collectSourcePayload())});
+    if (!r.ok) {
+      box.className = 'conn-result err';
+      box.innerHTML = `${badge('FAILED', 'err')} <span class="mono">${r.error}</span>`;
+      return;
+    }
+    const dl = document.getElementById('src-db-list');
+    dl.innerHTML = (r.databases || []).map(d => `<option value="${d}"></option>`).join('');
+    if (r.databases.length && !document.getElementById('src-db').value.trim()) {
+      document.getElementById('src-db').value = r.databases[0];
+    }
+    box.className = 'conn-result ok';
+    box.innerHTML = `${badge('DATABASES LOADED', 'ok')} Found ${r.databases.length}: <span class="mono">${r.databases.join(', ') || '(none)'}</span>`;
+  } catch (e) {
+    box.className = 'conn-result err';
+    box.textContent = e.message;
+  }
+}
+
+async function initEmulatorDb() {
+  try {
+    await saveTargetConn();
+    const r = await api('/api/connections/emulator/init', {method:'POST'});
+    toast(`Emulator ready: ${r.instance}/${r.database} (created: ${(r.created||[]).join(', ') || 'already exists'})`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function resetConns() {
+  try {
+    await api('/api/connections/reset', {method:'POST'});
+    toast('Reset connections to .env defaults');
+    await loadConnectionInfo();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveBothAndStartMigration() {
+  try {
+    const src = collectSourcePayload();
+    const tgt = collectTargetPayload();
+    await api('/api/connections/source', {method:'PUT', body:JSON.stringify(src)});
+    await api('/api/connections/target', {method:'PUT', body:JSON.stringify(tgt)});
+    await loadConnectionInfo();
+    const m = await api('/api/migrations', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: `${src.database || 'mysql'}-to-${tgt.database || 'spanner'}`,
+        source_database: src.database || null,
+        target_instance: tgt.instance || null,
+        target_database: tgt.database || null,
+      })
+    });
+    currentMigId = m.id;
+    toast(`Saved connections & created migration ${m.name}`);
+    await loadMigrations();
+    switchTab('schema');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadMigrations() {
+  const list = await api('/api/migrations');
+  const sel = document.getElementById('mig-select');
+  sel.innerHTML = list.length ? list.map(m => `<option value="${m.id}">${m.name} (${m.state})</option>`).join('') : '<option value="">No migrations yet</option>';
+  if (list.length) {
+    if (!currentMigId || !list.some(m => m.id === currentMigId)) currentMigId = list[0].id;
+    sel.value = currentMigId;
+    selectMigration(currentMigId);
+  }
+}
+
+function selectMigration(id) {
+  currentMigId = id;
+  if (sse) { sse.close(); sse = null; }
+  if (livePollTimer) { clearInterval(livePollTimer); livePollTimer = null; }
+  if (!id) return;
+  refreshAll();
+  if (new URLSearchParams(window.location.search).get('screenshot') === '1') {
+    const dot = document.getElementById('sse-dot');
+    if (dot) { dot.className = 'badge b-ok'; dot.textContent = 'SSE: live'; }
+    return;
+  }
+  connectSSE(id);
+  // Guarantee live progress updates every 2s on active tabs even if SSE reconnects
+  livePollTimer = setInterval(() => {
+    if (!currentMigId) return;
+    if (!document.getElementById('tab-bulk').classList.contains('hidden')) loadBulkTab();
+    if (!document.getElementById('tab-validation').classList.contains('hidden')) loadValidationStatus();
+    if (!document.getElementById('tab-cdc').classList.contains('hidden')) loadCDC();
+  }, 2000);
+}
+
+function connectSSE(id) {
+  const dot = document.getElementById('sse-dot');
+  sse = new EventSource(`/api/migrations/${id}/stream?interval=2`);
+  sse.onopen = () => { dot.className = 'badge b-ok'; dot.textContent = 'SSE: live'; };
+  sse.onerror = () => { dot.className = 'badge b-warn'; dot.textContent = 'SSE: reconnecting'; };
+  sse.addEventListener('update', ev => {
+    const payload = JSON.parse(ev.data);
+    renderSnapshot(payload.snapshot);
+    if (payload.new_logs && payload.new_logs.length) appendLogs(payload.new_logs);
+    if (!document.getElementById('tab-bulk').classList.contains('hidden')) loadBulkTab();
+    if (!document.getElementById('tab-validation').classList.contains('hidden')) loadValidationStatus();
+    if (!document.getElementById('tab-cdc').classList.contains('hidden')) loadCDC();
+  });
+}
+
+async function refreshAll() {
+  if (!currentMigId) return;
+  const snap = await api(`/api/migrations/${currentMigId}`);
+  renderSnapshot(snap);
+  loadSchemaTab(); loadBulkTab(); loadValidationTab(); loadCDC(); loadReadiness(); loadLogsAudit();
+}
+
+function renderSnapshot(s) {
+  lastSnap = s;
+  // Pipeline
+  const idx = STAGES.indexOf(s.state);
+  const hold = ['PAUSED','FAILED','NEEDS_ATTENTION'].includes(s.state);
+  document.getElementById('pipeline').innerHTML = STAGES.map((st, i) => {
+    let cls = 'stage';
+    if (st === s.state) cls += ' active';
+    else if (idx >= 0 && i < idx) cls += ' done';
+    return `<div class="${cls}">${st}</div>`;
+  }).join('') + (hold ? `<div class="stage hold">${s.state}</div>` : '');
+
+  document.getElementById('kpi-state').textContent = s.state;
+  document.getElementById('kpi-mig-meta').textContent = `${s.source_database} → ${s.target_instance}/${s.target_database}`;
+  document.getElementById('kpi-bulk').textContent = `${s.bulk.percent_complete}%`;
+  document.getElementById('kpi-bulk-sub').textContent = `${fmtNum(s.bulk.rows_copied)} / ${fmtNum(s.bulk.total_rows)} rows · ${s.bulk.total_retries} retries`;
+  const bulkOverallBar = document.getElementById('bulk-overall-bar');
+  if (bulkOverallBar && s.bulk) bulkOverallBar.style.width = `${s.bulk.percent_complete}%`;
+
+  const cdc = s.cdc || {};
+  document.getElementById('kpi-cdc').textContent = cdc.status === 'no_data' ? 'No Heartbeat' : `${cdc.status.toUpperCase()} (${cdc.lag_seconds ?? '—'}s)`;
+  document.getElementById('kpi-cdc-sub').textContent = cdc.binlog_file ? `${cdc.binlog_file}:${cdc.binlog_pos} · DLQ ${cdc.dlq_count}` : 'Waiting for CDC heartbeat';
+
+  if (s.validation) {
+    document.getElementById('kpi-val').innerHTML = s.validation.passed ? badge('PASSED', 'ok') : badge('FAILED', 'err');
+    document.getElementById('kpi-val-sub').textContent = `${s.validation.summary.tables_passed}/${s.validation.summary.tables_checked} tables · ${s.validation.total_discrepancies} diff`;
+  } else {
+    document.getElementById('kpi-val').textContent = 'Pending';
+    document.getElementById('kpi-val-sub').textContent = 'Run validation after bulk load';
+  }
+
+  document.getElementById('jobs-tbody').innerHTML = (s.jobs || []).map(j =>
+    `<tr><td><b>${j.type}</b></td><td>${badge(j.status, j.status==='completed'?'ok':j.status==='failed'?'err':j.status==='running'?'info':'warn')}</td><td class="mono">${j.worker_id||'inline'}</td><td class="mono">${(j.finished_at||j.started_at||'').slice(0,19).replace('T',' ')}</td></tr>`
+  ).join('') || '<tr><td colspan="4" class="muted">No jobs yet</td></tr>';
+
+  document.getElementById('history-tbody').innerHTML = (s.state_history || []).slice().reverse().map(h =>
+    `<tr><td class="mono">${(h.at||'').slice(0,19).replace('T',' ')}</td><td>${h.from}</td><td><b>${h.to}</b></td><td>${h.actor}</td><td class="muted">${h.reason||''}</td></tr>`
+  ).join('') || '<tr><td colspan="5" class="muted">No transitions yet</td></tr>';
+}
+
+async function testConn(which) {
+  const box = document.getElementById(which === 'source' ? 'src-test-result' : 'tgt-test-result');
+  box.className = 'conn-result';
+  box.textContent = `Testing ${which === 'source' ? 'MySQL Workbench' : 'Cloud Spanner'} connection...`;
+  try {
+    const payload = which === 'source' ? collectSourcePayload() : collectTargetPayload();
+    const r = await api(`/api/connections/${which}/test`, {method:'POST', body:JSON.stringify(payload)});
+    if (!r.ok) {
+      box.className = 'conn-result err';
+      box.innerHTML = `${badge('FAILED', 'err')} <span class="mono">${r.error || JSON.stringify(r)}</span>`;
+      return;
+    }
+    box.className = 'conn-result ok';
+    if (which === 'source') {
+      const cdcBadge = r.cdc_ready === true ? badge('CDC READY', 'ok') : (r.cdc_ready === false ? badge('CDC NOT READY', 'warn') : '');
+      const tbls = (r.table_names || []).length ? `<br>Tables (${r.tables}): <span class="mono">${r.table_names.join(', ')}</span>` : `<br>Tables: <b>${r.tables ?? 0}</b>`;
+      const bl = r.binlog_position ? `<br>Binlog: <span class="mono">${r.binlog_position.file}:${r.binlog_position.position}</span>` : '';
+      box.innerHTML = `${badge('CONNECTED', 'ok')} ${cdcBadge} <b>MySQL ${r.version || ''}</b> · DB: <span class="mono">${r.database || '(none)'}</span>${tbls}${bl}`;
+    } else {
+      const tbls = (r.table_names || []).length ? `<br>Existing Tables (${r.tables}): <span class="mono">${r.table_names.join(', ')}</span>` : `<br>Existing Tables: <b>${r.tables ?? 0}</b>`;
+      box.innerHTML = `${badge('CONNECTED', 'ok')} ${r.emulator ? badge('EMULATOR', 'info') : badge('CLOUD SPANNER', 'info')} <span class="mono">${r.instance}/${r.database}</span>${tbls}`;
+    }
+  } catch (e) {
+    box.className = 'conn-result err';
+    box.textContent = e.message;
+  }
+}
+
+// --- Schema & DDL ---
+function toggleDdlImport() { document.getElementById('ddl-import-box').classList.toggle('hidden'); }
+async function discoverSchema(fromText) {
+  if (!currentMigId) return;
+  try {
+    const body = fromText ? {ddl_text: document.getElementById('ddl-import-text').value, sync:true} : {sync:true};
+    const r = await api(`/api/migrations/${currentMigId}/discover-schema`, {method:'POST', body:JSON.stringify(body)});
+    toast(`Discovered ${r.result.tables} tables (${r.result.overall_classification})`);
+    await loadSchemaTab(); await refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+async function loadSchemaTab() {
+  if (!currentMigId) return;
+  try {
+    const c = await api(`/api/migrations/${currentMigId}/compatibility`);
+    const rep = c.report;
+    const sum = rep.summary;
+    document.getElementById('schema-summary').innerHTML =
+      `Tables: <b>${sum.tables}</b> · Overall: ${badge(rep.overall_classification, rep.overall_classification==='unsupported'?'err':rep.overall_classification==='warning'?'warn':'ok')} · Pending approvals: <b>${sum.pending_approvals}</b>`;
+    document.getElementById('findings-tbody').innerHTML = (rep.findings || []).map(f =>
+      `<tr><td class="mono">${f.id}</td><td>${badge(f.classification, f.classification==='unsupported'?'err':f.classification==='warning'?'warn':'info')}</td><td class="mono">${f.object}</td><td><b>${f.rule_id}</b></td><td>${f.details}<br><span class="muted">${f.recommendation}</span></td><td>${f.approved?badge('OK','ok'):badge('Needs Approval','warn')}</td></tr>`
+    ).join('') || '<tr><td colspan="6" class="muted">No compatibility issues found!</td></tr>';
+  } catch {}
+  try {
+    const d = await api(`/api/migrations/${currentMigId}/ddl`);
+    document.getElementById('ddl-meta').innerHTML = `Version v${d.version} · Status: ${badge(d.status, d.status==='approved'?'ok':'warn')} · Checksum: <span class="mono">${d.checksum.slice(0,16)}</span> · Statements: ${d.ddl.summary.statements_total}`;
+    document.getElementById('ddl-code').textContent = d.ddl.full_sql || '-- Empty DDL';
+  } catch {}
+}
+async function approveFindings() {
+  try { const r = await api(`/api/migrations/${currentMigId}/compatibility/approve`, {method:'POST', body:'{}'}); toast(`Approved ${r.approved_count} finding(s)`); loadSchemaTab(); } catch (e) { toast(e.message, true); }
+}
+async function generateDDL() {
+  try { const r = await api(`/api/migrations/${currentMigId}/generate-ddl`, {method:'POST', body:JSON.stringify({sync:true})}); toast(`Generated DDL v${r.result.ddl_version}`); loadSchemaTab(); refreshAll(); } catch (e) { toast(e.message, true); }
+}
+async function approveDDL() {
+  try { const r = await api(`/api/migrations/${currentMigId}/ddl/approve`, {method:'POST'}); toast(`Approved DDL v${r.version}`); loadSchemaTab(); } catch (e) { toast(e.message, true); }
+}
+async function deployDDL(dry) {
+  try {
+    const deferIdx = document.getElementById('ddl-defer-idx')?.checked || false;
+    const r = await api(`/api/migrations/${currentMigId}/deploy-schema`, {method:'POST', body:JSON.stringify({dry_run:dry, auto_approve:true, defer_indexes:deferIdx, sync:true})});
+    const defMsg = r.result.deferred_indexes_count ? `, ${r.result.deferred_indexes_count} indexes deferred until after bulk` : '';
+    toast(dry ? `Dry-run: ${r.result.planned.length} to apply, ${r.result.already_present_count} already exist${defMsg}` : `Deployed ${r.result.applied_count} (${r.result.already_present_count} already existed${defMsg})`);
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+function downloadDDL() { if (currentMigId) window.open(`/api/migrations/${currentMigId}/ddl?format=sql`, '_blank'); }
+
+// --- Bulk ---
+async function startBulk(reset) {
+  try {
+    const body = {
+      batch_size: Number(document.getElementById('bulk-batch').value)||2000,
+      fetch_size: Number(document.getElementById('bulk-fetch').value)||5000,
+      workers: Number(document.getElementById('bulk-workers').value)||6,
+      partitions_per_table: Number(document.getElementById('bulk-parts').value)||8,
+      reset_checkpoints: reset,
+      sync: false
+    };
+    const r = await api(`/api/migrations/${currentMigId}/bulk/start`, {method:'POST', body:JSON.stringify(body)});
+    toast(`Bulk job ${r.job.id} queued (batch=${body.batch_size}, fetch=${body.fetch_size}, workers=${body.workers})`);
+    loadBulkTab();
+  } catch (e) { toast(e.message, true); }
+}
+async function loadBulkTab() {
+  if (!currentMigId) return;
+  try {
+    const b = await api(`/api/migrations/${currentMigId}/bulk/status`);
+    document.getElementById('bulk-overall-bar').style.width = `${b.percent_complete}%`;
+    const tsEl = document.getElementById('bulk-live-ts');
+    if (tsEl) { tsEl.className = 'badge b-ok'; tsEl.textContent = `live: ${new Date().toLocaleTimeString()}`; }
+    document.getElementById('bulk-tbody').innerHTML = (b.tables || []).map(t => {
+      const cps = (t.checkpoints || []).map(c => `P${c.partition_id}:${c.status}${c.last_pk?`(${JSON.stringify(c.last_pk)})`:''}`).join(', ');
+      return `<tr><td><b>${t.table}</b></td><td>${badge(t.status, t.status==='completed'?'ok':t.status==='failed'?'err':t.status==='running'?'info':'warn')}</td>`+
+        `<td><div class="bar-bg"><div class="bar-fill" style="width:${t.pct}%"></div></div><span class="muted">${t.pct}%</span></td>`+
+        `<td class="mono">${fmtNum(t.rows_copied)} / ${fmtNum(t.total_rows)}</td><td class="mono">${fmtNum(t.rows_per_sec)}</td><td class="mono">${t.eta_seconds!=null?t.eta_seconds+'s':'—'}</td>`+
+        `<td>${t.retries}</td><td>${t.rejected_rows}</td><td class="mono muted">${cps||'—'}</td></tr>`;
+    }).join('') || '<tr><td colspan="9" class="muted">No bulk migration progress recorded yet.</td></tr>';
+  } catch {}
+}
+
+// --- Validation ---
+let _valWasActive = false;
+async function runValidation() {
+  const checks = Array.from(document.querySelectorAll('.vchk:checked')).map(x => x.value);
+  try {
+    const r = await api(`/api/migrations/${currentMigId}/validation/run`, {method:'POST', body:JSON.stringify({checks, sync:false})});
+    toast(`Validation job ${r.job.id} started (${checks.join(', ')})`);
+    _valWasActive = true;
+    await loadValidationStatus();
+  } catch (e) { toast(e.message, true); }
+}
+async function loadValidationStatus() {
+  if (!currentMigId) return;
+  try {
+    const st = await api(`/api/migrations/${currentMigId}/validation/status`);
+    const btn = document.getElementById('val-run-btn');
+    const tsEl = document.getElementById('val-live-ts');
+    const box = document.getElementById('val-progress-box');
+    if (btn) btn.disabled = !!st.active;
+    if (tsEl) {
+      tsEl.className = 'badge ' + (st.active ? 'b-info' : (st.status === 'completed' ? 'b-ok' : (st.status === 'failed' ? 'b-err' : 'b-muted')));
+      tsEl.textContent = st.active ? `running · ${new Date().toLocaleTimeString()}` : st.status;
+    }
+    const p = st.progress;
+    if (st.active || p) {
+      box.classList.remove('hidden');
+      const pct = p ? p.percent_complete : (st.status === 'completed' ? 100 : 0);
+      document.getElementById('val-overall-bar').style.width = `${pct}%`;
+      document.getElementById('val-progress-pct').innerHTML = `<b>${pct}%</b>`;
+      document.getElementById('val-progress-label').innerHTML = p
+        ? `${badge(st.status, st.active?'info':st.status==='completed'?'ok':'err')} Phase: <b>${p.phase}</b>${p.current_table?` · Table: <b>${p.current_table}</b>`:''} · ${p.tables_completed}/${p.tables_total} tables · ${p.elapsed_seconds}s`
+        : `${badge(st.status, st.active?'info':'muted')} Waiting for worker to claim validation job...`;
+      if (p && p.tables) {
+        document.getElementById('val-progress-tbody').innerHTML = p.tables.map(t =>
+          `<tr><td><b>${t.table}</b></td><td>${badge(t.status, t.status==='passed'?'ok':t.status==='failed'?'err':t.status==='running'?'info':'muted')}</td>`+
+          `<td><div class="bar-bg"><div class="bar-fill" style="width:${t.pct}%"></div></div><span class="muted">${t.pct}%</span></td>`+
+          `<td class="mono">${t.current_check||'—'}</td>`+
+          `<td class="mono">${t.rows_hashed?`${fmtNum(t.rows_hashed)}${t.total_rows?` / ${fmtNum(t.total_rows)}`:''}`:'—'}</td>`+
+          `<td class="mono">${t.rows_per_sec?`${fmtNum(t.rows_per_sec)} r/s`:'—'}</td></tr>`
+        ).join('');
+      }
+    } else {
+      box.classList.add('hidden');
+    }
+    if (_valWasActive && !st.active) {
+      _valWasActive = false;
+      await loadValidationTab();
+      await refreshAll();
+    }
+  } catch {}
+}
+async function loadValidationTab() {
+  if (!currentMigId) return;
+  loadValidationStatus();
+  try {
+    const v = await api(`/api/migrations/${currentMigId}/validation/latest`);
+    const rep = v.report;
+    document.getElementById('val-summary').innerHTML =
+      `Overall: ${badge(rep.passed?'PASSED':'FAILED', rep.passed?'ok':'err')} · Duration: <b>${rep.elapsed_seconds}s</b> · Discrepancies: <b>${rep.total_discrepancies}</b> · Schema: ${badge(rep.schema?.passed?'OK':'FAIL', rep.schema?.passed?'ok':'err')}`;
+    document.getElementById('val-tbody').innerHTML = (rep.tables || []).map(t => {
+      const ch = t.checks || {};
+      const cell = (c, txt) => !c ? '<span class="muted">—</span>' : `${badge(c.passed?'PASS':'FAIL', c.passed?'ok':'err')} <span class="mono muted">${txt}</span>`;
+      return `<tr><td><b>${t.table}</b></td><td>${badge(t.passed?'PASS':'FAIL', t.passed?'ok':'err')}</td>`+
+        `<td>${cell(ch.counts, ch.counts?`${fmtNum(ch.counts.source_count)} / ${fmtNum(ch.counts.target_count)} (${ch.counts.match_pct}%)`:'')}</td>`+
+        `<td>${cell(ch.aggregates, ch.aggregates?`${ch.aggregates.metrics_checked} metrics, ${ch.aggregates.mismatches.length} diff`:'')}</td>`+
+        `<td>${cell(ch.hashes, ch.hashes?(ch.hashes.skipped?'skipped':`${fmtNum(ch.hashes.rows_hashed)} rows · ${(ch.hashes.source_checksum||'').slice(0,10)}`):'')}</td>`+
+        `<td>${cell(ch.samples, ch.samples?`${ch.samples.samples_checked} sampled`:'')}</td>`+
+        `<td>${cell(ch.fk_orphans, ch.fk_orphans?`${ch.fk_orphans.total_orphans} orphans`:'')}</td></tr>`;
+    }).join('');
+    document.getElementById('val-json').textContent = JSON.stringify(rep, null, 2);
+  } catch {}
+}
+
+// --- CDC ---
+async function startCDC() {
+  if (!currentMigId) return;
+  try {
+    const body = {
+      from_current: document.getElementById('cdc-from-current').checked,
+      dry_run: document.getElementById('cdc-dry-run').checked,
+      sync: false
+    };
+    const r = await api(`/api/migrations/${currentMigId}/cdc/start`, {method:'POST', body:JSON.stringify(body)});
+    toast(`CDC stream job ${r.job.id} started`);
+    loadCDC(); refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+async function stopCDC() {
+  if (!currentMigId) return;
+  try {
+    const r = await api(`/api/migrations/${currentMigId}/cdc/stop`, {method:'POST'});
+    toast(r.count ? `Stop requested for ${r.count} CDC job(s)` : 'No active CDC job running');
+    loadCDC(); refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+async function checkCDCReadiness() {
+  if (!currentMigId) return;
+  try {
+    const r = await api(`/api/migrations/${currentMigId}/cdc/readiness`);
+    const rows = (r.checks || []).map(c =>
+      `<div class="chk-row"><div><b>${c.title}</b><div class="muted mono" style="font-size:12px">${typeof c.value==='object'?JSON.stringify(c.value):c.value}</div></div>`+
+      `<div>${badge(c.passed?'PASS':(c.required?'FAIL':'WARN'), c.passed?'ok':(c.required?'err':'warn'))}</div></div>`
+    ).join('');
+    document.getElementById('cdc-readiness').innerHTML =
+      `<div style="margin-bottom:8px">Overall Binlog Readiness: ${badge(r.ready?'READY':'NOT READY', r.ready?'ok':'err')} · Database: <span class="mono">${r.database}</span></div>${rows}`;
+  } catch (e) { toast(e.message, true); }
+}
+async function loadCDC() {
+  if (!currentMigId) return;
+  try {
+    const c = await api(`/api/migrations/${currentMigId}/cdc/status`);
+    const aj = c.active_job;
+    document.getElementById('cdc-job-banner').innerHTML = aj
+      ? `Active CDC Worker Job: ${badge(aj.status, aj.status==='running'?'ok':'info')} <span class="mono">${aj.id}</span>`
+      : `Active CDC Worker Job: ${badge('idle', 'muted')} (start integrated CDC above or push heartbeats from scripts/cdc_sync.py)`;
+    document.getElementById('cdc-kpis').innerHTML = [
+      ['Status', badge(c.status, c.connected?'ok':c.status==='no_data'?'muted':'warn'), `Source: ${c.source}`],
+      ['Replication Lag', c.lag_seconds!=null?`${c.lag_seconds}s`:'—', `Threshold ≤ ${c.max_lag_threshold_seconds}s`],
+      ['Throughput', c.events_per_sec!=null?`${c.events_per_sec} ev/s`:'—', `Applied: ${fmtNum(c.events_applied)}`],
+      ['Errors / DLQ', `${c.errors} / ${c.dlq_count}`, c.heartbeat_age_seconds!=null?`Age: ${c.heartbeat_age_seconds}s`:'No heartbeat']
+    ].map(([l,v,s]) => `<div class="kpi"><div class="label">${l}</div><div class="val">${v}</div><div class="sub">${s}</div></div>`).join('');
+    document.getElementById('cdc-checkpoint').textContent = JSON.stringify({binlog_file:c.binlog_file, binlog_pos:c.binlog_pos, gtid_set:c.gtid_set, checkpoint:c.checkpoint}, null, 2);
+    document.getElementById('cdc-tables').textContent = JSON.stringify(c.tables || {}, null, 2);
+    renderSparkline(c.history || []);
+  } catch {}
+}
+function renderSparkline(hist) {
+  const svg = document.getElementById('cdc-spark');
+  const pts = hist.map(h => h.lag_seconds).filter(v => v != null);
+  if (pts.length < 2) { svg.innerHTML = '<text x="14" y="36" fill="#93a4c3" font-size="12">Not enough CDC samples yet</text>'; return; }
+  const max = Math.max(...pts, 1);
+  const poly = pts.map((v, i) => `${(i/(pts.length-1))*580 + 10},${56 - (v/max)*46}`).join(' ');
+  svg.innerHTML = `<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${poly}" />`;
+}
+async function sendDemoHeartbeat() {
+  if (!currentMigId) return;
+  const lag = +(Math.random() * 1.4).toFixed(2);
+  await api(`/api/migrations/${currentMigId}/cdc/heartbeat`, {
+    method:'POST',
+    body: JSON.stringify({
+      connector:'binlog-direct', status:'running', binlog_file:'mysql-bin.000014',
+      binlog_pos: Math.floor(1200000 + Math.random()*90000), lag_seconds: lag,
+      events_applied: Math.floor(4200 + Math.random()*500), events_per_sec: +(85 + Math.random()*40).toFixed(1),
+      errors:0, dlq_count:0,
+      tables:{features:{ins:0,upd:2,del:0}, customers:{ins:140,upd:312,del:4}, products:{ins:12,upd:45,del:0}, orders:{ins:3810,upd:190,del:3}},
+      checkpoint:{file:'mysql-bin.000014', pos:1254321, updated_by:'cdc_sync.py'}
+    })
+  });
+  toast(`Recorded CDC heartbeat (lag=${lag}s)`);
+  loadCDC();
+}
+
+// --- Cutover ---
+async function loadReadiness() {
+  if (!currentMigId) return;
+  try {
+    const r = await api(`/api/migrations/${currentMigId}/cutover/readiness`);
+    document.getElementById('auto-gates').innerHTML = r.automated_checks.map(g =>
+      `<div class="chk-row"><div><b>${g.title}</b><div class="muted" style="font-size:12px">${g.details}</div></div><div>${badge(g.passed?'PASS':'BLOCKED', g.passed?'ok':'err')}</div></div>`
+    ).join('');
+    document.getElementById('manual-gates').innerHTML = r.manual_checks.map(m =>
+      `<div class="chk-row"><div><b>${m.title}</b><div class="muted" style="font-size:12px">${m.description}</div></div>`+
+      `<div class="row-actions"><button class="${m.done?'ok':'sec'}" onclick="toggleCheck('${m.key}','${m.done?'pending':'done'}')">${m.done?'Done ✓':'Mark Done'}</button></div></div>`
+    ).join('');
+    document.getElementById('co-policy').textContent = 'Rollback policy: ' + r.rollback_policy.description;
+    const reps = await api(`/api/migrations/${currentMigId}/cutover/reports`);
+    document.getElementById('co-reports').textContent = JSON.stringify(reps, null, 2);
+  } catch {}
+}
+async function toggleCheck(key, status) {
+  try { await api(`/api/migrations/${currentMigId}/cutover/checklist/${key}`, {method:'PATCH', body:JSON.stringify({status})}); loadReadiness(); } catch (e) { toast(e.message, true); }
+}
+async function approveCutover() {
+  try {
+    const freeze = document.getElementById('co-freeze').checked;
+    const r = await api(`/api/migrations/${currentMigId}/cutover/approve`, {method:'POST', body:JSON.stringify({freeze_source:freeze, run_final_validation:true})});
+    toast(`Cutover started (${r.state})`); loadReadiness(); refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+async function completeCutover() {
+  try { const r = await api(`/api/migrations/${currentMigId}/cutover/complete`, {method:'POST', body:JSON.stringify({notes:'Observation passed'})}); toast(`Migration ${r.state}`); loadReadiness(); refreshAll(); } catch (e) { toast(e.message, true); }
+}
+async function rollbackCutover() {
+  const reason = prompt('Reason for rollback:');
+  if (!reason) return;
+  try {
+    const r = await api(`/api/migrations/${currentMigId}/cutover/rollback`, {method:'POST', body:JSON.stringify({reason, unfreeze_source:true})});
+    toast(r.report.safe_clean_rollback ? 'Rollback clean: no Spanner drift' : 'Rollback executed — Spanner drift detected! Check report.', !r.report.safe_clean_rollback);
+    loadReadiness(); refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+// --- Pause/Resume & Logs ---
+async function pauseMig() { try { await api(`/api/migrations/${currentMigId}/pause`, {method:'POST', body:'{}'}); toast('Migration paused'); refreshAll(); } catch (e) { toast(e.message, true); } }
+async function resumeMig() { try { await api(`/api/migrations/${currentMigId}/resume`, {method:'POST', body:'{}'}); toast('Migration resumed'); refreshAll(); } catch (e) { toast(e.message, true); } }
+function appendLogs(rows) {
+  const box = document.getElementById('log-box');
+  rows.forEach(r => {
+    const div = document.createElement('div');
+    div.className = `log-row log-${r.level}`;
+    div.textContent = `[${(r.at||'').slice(11,19)}] [${r.level}] [${r.source}] ${r.message}`;
+    box.appendChild(div);
+  });
+  box.scrollTop = box.scrollHeight;
+}
+async function loadLogsAudit() {
+  if (!currentMigId) return;
+  const [logs, audits] = await Promise.all([
+    api(`/api/migrations/${currentMigId}/logs?limit=150`),
+    api(`/api/migrations/${currentMigId}/audit`)
+  ]);
+  const box = document.getElementById('log-box');
+  box.innerHTML = '';
+  appendLogs(logs);
+  document.getElementById('audit-tbody').innerHTML = audits.slice().reverse().map(a =>
+    `<tr><td class="mono">${(a.at||'').slice(0,19).replace('T',' ')}</td><td>${a.actor}</td><td><b>${a.action}</b></td><td class="mono muted">${JSON.stringify(a.details)}</td></tr>`
+  ).join('') || '<tr><td colspan="4" class="muted">No audit events yet</td></tr>';
+}
+
+// --- Create Modal ---
+function openCreateModal() { document.getElementById('create-modal').classList.remove('hidden'); }
+function closeCreateModal() { document.getElementById('create-modal').classList.add('hidden'); }
+async function createMigration() {
+  try {
+    const payload = {
+      name: document.getElementById('cm-name').value.trim(),
+      source_database: document.getElementById('cm-src').value.trim() || null,
+      target_instance: document.getElementById('cm-inst').value.trim() || null,
+      target_database: document.getElementById('cm-tgt').value.trim() || null,
+    };
+    const m = await api('/api/migrations', {method:'POST', body:JSON.stringify(payload)});
+    closeCreateModal();
+    currentMigId = m.id;
+    toast(`Created migration ${m.id}`);
+    await loadMigrations();
+  } catch (e) { toast(e.message, true); }
+}
+
+init();
+</script>
+</body>
+</html>
