@@ -94,3 +94,12 @@ ${btn('settings','<span>Load settings</span>','tune','outline','Load settings')}
 <div class="scroll"><table class="progress"><thead><tr><th>Table name</th><th>Status</th><th>Progress</th><th>Rows migrated</th><th>Rows/s</th><th>ETA</th><th></th></tr></thead><tbody>
 ${data.map(t=>{let p=t.count/t.size*100,open=expanded.has(t.i);return `<tr data-do="expand${t.i}"><td><span class="name">${ic('table',17)}${t.name}</span></td><td>${badge(t.state)}</td><td><div class="percent">${bar(p,t.state)}${p===100||!p?p:p.toFixed(2)}%</div></td><td>${fmt(t.count)} <em>/ ${fmt(t.size)}</em></td><td>${t.rate?fmt(t.rate):'—'}</td><td>${t.rate?duration((t.size-t.count)/t.rate):'—'}</td><td><button type="button" class="icon checkpointToggle" data-do="expand${t.i}" aria-label="Toggle ${t.name} checkpoints" aria-expanded="${open}" aria-controls="details-${t.i}">${ic('chevron',19)}</button></td></tr>${detail(t)}`}).join('')||'<tr><td colspan="7">No tables match this status.</td></tr>'}</tbody></table></div></section>`
 }
+const summary=(items)=>`<dl>${items.map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>`
+const grid=(cols,data)=>`<div class="scroll"><table><thead><tr>${cols.map(x=>'<th>'+x+'</th>').join('')}</tr></thead><tbody>${data.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')}</tbody></table></div>`
+const panel=(title,contents,action='')=>`<section class="tablebox"><div class="flex sectiontitle"><h2>${title}</h2>${action}</div>${contents}</section>`
+const findingTypes=[
+['Warning','Sequential primary key','Sequential keys can concentrate writes. Review key distribution before cutover.'],
+['Convertible','Datetime conversion','Confirm these MySQL values use UTC before converting to TIMESTAMP.'],
+['Warning','Case-insensitive key','Check for case variants before switching to binary string comparison.'],
+['Supported','Large table','Use parallel primary key partitions and checkpoints.']]
+const findings=[['customers.customer_id',0],['customers.created_at',1],['customers.updated_at',1],['customers.customer_code',2],['customers.contact_email',2],['features.created_at',1],['features.updated_at',1],['features.feature_code',2],['orders',3],['orders.order_id',0],['orders.order_date',1],['orders.updated_at',1],['orders.order_number',2],['products.created_at',1],['products.updated_at',1],['products.sku',2]]
