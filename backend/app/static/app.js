@@ -459,11 +459,12 @@ async function loadPageData(targetPage = page) {
   if (!id) return
   try {
     if (targetPage === 2) {
+      const arts = appState.snapshot?.artifacts || {}
       const [inv, comp, ddl, dep] = await Promise.allSettled([
-        api(`/api/migrations/${id}/schema`),
-        api(`/api/migrations/${id}/compatibility`),
-        api(`/api/migrations/${id}/ddl`),
-        api(`/api/migrations/${id}/deployment`),
+        arts.schema_inventory ? api(`/api/migrations/${id}/schema`) : Promise.resolve(null),
+        arts.compatibility_report ? api(`/api/migrations/${id}/compatibility`) : Promise.resolve(null),
+        arts.ddl ? api(`/api/migrations/${id}/ddl`) : Promise.resolve(null),
+        arts.schema_deployment ? api(`/api/migrations/${id}/deployment`) : Promise.resolve(null),
       ])
       appState.schemaInv = inv.status === 'fulfilled' ? inv.value : null
       appState.compatibility = comp.status === 'fulfilled' ? comp.value : null
@@ -479,12 +480,13 @@ async function loadPageData(targetPage = page) {
     } else if (targetPage === 4) {
       appState.cdc = await api(`/api/migrations/${id}/cdc/status?history_limit=40`)
     } else if (targetPage === 5) {
-      const [vs, vl] = await Promise.allSettled([
-        api(`/api/migrations/${id}/validation/status`),
-        api(`/api/migrations/${id}/validation/latest`),
-      ])
-      if (vs.status === 'fulfilled') appState.validationStatus = vs.value
-      appState.validationReport = vl.status === 'fulfilled' ? vl.value : null
+      const vs = await api(`/api/migrations/${id}/validation/status`)
+      appState.validationStatus = vs
+      if (vs?.has_report) {
+        try { appState.validationReport = await api(`/api/migrations/${id}/validation/latest`) } catch { appState.validationReport = null }
+      } else {
+        appState.validationReport = null
+      }
     } else if (targetPage === 6) {
       const [rd, rp] = await Promise.allSettled([
         api(`/api/migrations/${id}/cutover/readiness`),
@@ -579,7 +581,7 @@ function startAuxPoller() {
       try {
         const prevActive = appState.validationStatus?.active
         appState.validationStatus = await api(`/api/migrations/${id}/validation/status`)
-        if (prevActive && !appState.validationStatus?.active) {
+        if (appState.validationStatus?.has_report && ((prevActive && !appState.validationStatus?.active) || !appState.validationReport)) {
           try { appState.validationReport = await api(`/api/migrations/${id}/validation/latest`) } catch {}
         }
         render()
