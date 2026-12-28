@@ -87,3 +87,26 @@ return `<div class="flex"><h2>Overview & connections</h2><small>Snapshot · Cred
 <div class="snapshot"><b>${saved?'Connected in snapshot':'Simulation'} · Cloud Spanner</b><span>${esc(m.instance||instance)}/${esc(m.target)}</span><small>${saved?'Saved in UI · Existing tables at setup: 0':'Sample target'}</small><small>Captured schema · 4 tables · 17 statements · GoogleSQL</small></div></section></div>
 <section class="flex activeconfig"><div><b>Active source</b> · mysql://${esc(m.user||'user')}@${esc(m.host||'host')}:${esc(m.port)}/${esc(m.src)} (TLS: ${m.tls?'ON':'OFF'})<br><b>Active target</b> · projects/${esc(m.project||project)}/instances/${esc(m.instance||instance)}/databases/${esc(m.target)} (Auth: ${m.auth==='Google sign-in'?'google':'oauth_manual'})<br><b>State store</b> · sqlite &nbsp; <b>Mode</b> · worker</div><div class="actions">${btn('both','Save both & start migration','','primary')}${btn('defaults','Reset to .env defaults','','outline')}</div></section>`
 }
+const historical=[
+['16:43:13',4,5,'Bulk migration started'],
+['16:42:52',4,4,'Applied 0 · existing 16'],
+['16:42:00',4,4,'Applied 0 · existing 16'],
+['16:41:24',4,4,'Applied 16 · existing 0'],
+['16:41:21',3,4,'Applied 0 · existing 16'],
+['16:40:59',2,3,'v1 generated'],
+['16:40:48',1,2,'overall=warning'],
+['16:40:48',0,1,'4 tables discovered']]
+function recent(){
+const captured=m===jobs[0],list=[['bulk_migration',status(),captured?'demo-worker-01':m.workers+' workers',captured?'2026-12-27 16:43:13':'Preview']]
+if(captured)for(let i of [1,2,3,4,5,7])list.push([i===7?'discover_schema':i===5?'generate_ddl':'deploy_schema','Completed','inline','2026-12-27 '+historical[i][0]])
+return panel('Recent jobs',grid(['Type','Status','Worker','Finished / last update'],list.map(([job,state,worker,time])=>[job,badge(state),worker,time])))
+}
+function logs(){
+const data=m.logs.map(([time,reason,from,to])=>[time,from||'Preview',to||'Preview','dashboard-operator',esc(reason)])
+if(m===jobs[0])for(let [time,from,to,reason] of historical)data.push(['2026-12-27 '+time,stages[from],stages[to],'dashboard-operator',reason])
+return `<div id="audit">${panel('State machine history',grid(['Time','From','To','Actor','Reason'],data),btn('logExport','Export log','download','outline'))}</div>`
+}
+function overview(){return connections()+recent()+logs()}
+function bulkTools(){
+return `<section class="bulkTools"><div class="flex"><div><h2>Bulk data migration</h2><p class="sub">Parallel keyset + checkpoints · Batch size ${fmt(m.batch)} · ${m.workers} workers</p></div><div class="actions">${btn('checkpoints',expanded.size===4?'Collapse checkpoints':'Show checkpoints','table','outline')}${btn('startLoad','Start / resume bulk load','play','primary')}${btn('reset','Reset & restart','reset','outline')}</div></div></section>`
+}
