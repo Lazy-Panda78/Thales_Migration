@@ -128,3 +128,78 @@ view.innerHTML=`<div class="wrap"><div class="flex heading"><h1>${pages[page]}${
 pane.scrollTo({top,behavior:'instant'})
  document.title=pages[page]+' · Thales'
 }
+Object.assign(m,sampleSource,sampleTarget)
+shell()
+render()
+function modal(title,html,confirm='',a=''){
+const d=$('#modal');overlay=a;const wasOpen=d.open
+d.innerHTML=`<form><div class="flex"><h2 id="modalTitle">${title}</h2>${btn('close','','close','','Close')}</div>${html}${confirm?`<div class="actions end">${btn('close','Cancel')}<button class="primary">${confirm}</button></div>`:''}</form>`
+if(!d.open)d.showModal()
+if(wasOpen)enterContent(d.firstElementChild)
+d.scrollTop=0
+}
+const closeModal=()=>$('#modal').close()
+function go(i){
+ const drawer=document.body.classList.contains('open')
+ page=i;closeModal();closeDrawer();render()
+ if(drawer)pane.focus({preventScroll:true})
+}
+function download(name,content,type='text/plain'){
+let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([content],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+}
+function search(q=''){
+let list=[...pages.map((x,i)=>['page'+i,x,icons[i]]),...names.map((x,i)=>['table'+i,x,'table']),...jobs.map((x,i)=>['job'+i,x.src+' → '+x.target,'db']),['settings','Load settings','tune'],['ddl','GoogleSQL DDL','code']]
+$('#results').innerHTML=list.filter(x=>x[1].toLowerCase().includes(q.toLowerCase())).map(([a,t,i])=>btn(a,esc(t),i)).join('')||'<p>No matches found.</p>'
+}
+function resetView(){filter='All tables';expanded.clear();clock=0;schemaTab=0;schemaFilter='All findings'}
+function advance(complete=false){
+if(done()||m.paused&&!complete)return
+m.snapshot=false;let current=rows().find(t=>t.count<t.size)
+m.rows=complete?total:Math.min(total,m.rows+Math.min(current.size-current.count,Math.round(rates[current.i]*5)))
+if(done()){m.paused=false;log('Bulk migration completed')}
+}
+function setAction(a){
+if(a.startsWith('page')){if(a==='page2')schemaTab=0;return go(Number(a.slice(4)))}
+if(a.startsWith('expand'))return toggleCheckpoints(Number(a.slice(6)))
+if(/^table\d/.test(a)){filter='All tables';expanded=new Set([+a.slice(5)]);go(3);scrollPaneTo(view.querySelector('.expanded:not([inert])'),true);return}
+if(/^job\d/.test(a)){m=jobs[+a.slice(3)];resetView();go(3);return}
+switch(a){
+default:setupActions(a);break
+case 'menu':document.body.classList.toggle(smallScreen.matches?'open':'collapse');updateMenu();break
+case 'close':closeModal();break
+case 'project':modal('Thales Migration Dev',summary([['Project ID',project],['Spanner instance',instance],['Region','asia-south1'],['Edition','Enterprise'],['Databases','b2b_software_migration, thales_tool_demo']])+btn('switch','Select migration','bulk','outline'));break
+case 'connections':go(1);break
+case 'switch':modal('Select migration','<div class="resultlist">'+jobs.map((x,i)=>btn('job'+i,esc(x.src)+' → '+esc(x.target)+' · '+(i===0?'Snapshot':'Preview '+i),m===x?'check':'db')).join('')+'</div>'+btn('new','New migration','plus','primary'));break
+case 'new':case 'edit':{
+const fresh=a==='new'
+modal(fresh?'New migration':'Edit preview connection',`<p class="sub">${fresh?'Create a local simulation with the four sample tables.':'Edit the local source and target labels.'} Credentials are never requested.</p>
+${field('MySQL database','src',fresh?'':m.src,'text','maxlength="64" pattern="[A-Za-z0-9_]+"')}<div class="pair">${field('Host (optional)','host',fresh?'':m.host,'text','maxlength="120"').replace(' required','')}${field('Port','port',fresh?3306:m.port,'number','min="1" max="65535"')}</div>
+<label class="check"><input type="checkbox" name="tls" ${fresh||m.tls?'checked':''}>Enable SSL / TLS</label>
+${field('Spanner database','target',fresh?'':m.target,'text','maxlength="30" pattern="[a-z][a-z0-9_\\-]*"')}<p class="sub">Instance · ${instance}</p>`,fresh?'Start preview':'Save changes',a);break}
+case 'pause':{
+const prev=status()
+if(!m.rows&&!m.paused)advance();else m.paused=!m.paused
+let msg=prev==='Running'?'Bulk migration paused':prev==='Ready'?'Bulk migration started':'Bulk migration resumed'
+log(msg);render();toast(msg+' in preview');break}
+case 'refresh':if(status()==='Running')advance();clock=Date.now();render();toast('Preview refreshed'+(status()==='Running'?' · advanced 5 seconds':''));break
+case 'settings':modal('Load settings',`<p class="sub">Parallel keyset migration · changes stay in this preview.</p><div class="pair">${field('Batch size','batch',m.batch,'number','min="1" max="100000"')}${field('Parallel workers','workers',m.workers,'number','min="1" max="16"')}</div><div class="actions">${btn('reset','Reset & restart','reset','outline')}${!done()?btn('finish','Skip to completion','check','outline'):''}</div>`,'Save settings','settings');break
+case 'reset':modal('Restart bulk load?','<p>Clear the simulated checkpoints and later stages for this migration. The cloud database will stay unchanged.</p>','Restart preview','reset');break
+case 'finish':modal('Complete the sample bulk load?','<p>Set all four sample tables to 100% to explore replication, validation and cutover.</p>','Complete preview','finish');break
+case 'search':modal('Search Thales','<input id="query" aria-label="Search" autocomplete="off" placeholder="Search migrations, tables, and more"><div id="results" class="resultlist"></div>');search();$('#query').focus();break
+case 'preview':modal('Preview mode',`<p>${about}</p><p>Refresh advances a running sample by five seconds. Under Load settings, choose Skip to completion to explore CDC, validation and cutover.</p>`+btn('settings','Load settings','tune','outline'));break
+case 'progressInfo':modal('Overall progress','<p>The reference shows 445,024 rows overall, while the four table counters add up to 443,024. The preview preserves both readings. Refresh synchronizes them and advances a running simulation by five seconds. Remaining time uses each table’s sample rate.</p><p>Expand a row to view the last primary key for each partition, retries and rejected rows.</p>');break
+case 'help':modal('Help & support',`<p>${about}</p><p>Press / to search. Select a table to view its checkpoints. Use Load settings to restart the sample or skip to the next stage.</p>${btn('docs','API documentation','book','outline')}${btn('page7','Logs & audit','logs','outline')}`);break
+case 'docs':modal('API documentation','<p>Google Cloud API references for the source and target services.</p><div class="resultlist"><a href="https://cloud.google.com/spanner/docs/reference/rest" target="_blank" rel="noopener">Cloud Spanner REST API</a><a href="https://cloud.google.com/spanner/docs/reference/standard-sql/data-definition-language" target="_blank" rel="noopener">GoogleSQL data definition language</a><a href="https://cloud.google.com/sql/docs/mysql/admin-api/rest" target="_blank" rel="noopener">Cloud SQL Admin API for MySQL</a></div>');break
+case 'alerts':unread=false;$('.dot')?.classList.remove('dot');modal('Notifications',`<h3>${rows().filter(t=>t.count===t.size).length} of 4 tables complete</h3><p>${fmt(m.rows)} rows migrated in the preview.</p><h3>${m.cdc?'Heartbeat received':'CDC awaiting heartbeat'}</h3><p>${m.cdc?'Replication is active.':'Replication can start after the bulk load.'}</p>${btn('page7','View audit history','logs','outline')}`);break
+case 'profile':modal('Dashboard operator','<p>Local preview</p>'+btn('project','Project details','project','outline')+btn('preview','About preview mode','info','outline'));break
+case 'csv':download('thales-progress.csv',['table,status,rows_migrated,total_rows,rows_per_second,retries,rejected',...rows().filter(t=>filter==='All tables'||t.state===filter).map(t=>[t.name,t.state,t.count,t.size,t.rate,0,0].join(','))].join('\n'),'text/csv');break
+case 'logExport':download('thales-history.txt',$('#audit table').innerText);break
+case 'ddl':schemaTab=1;go(2);break
+case 'findings':schemaTab=0;go(2);break
+case 'sql':download('thales-schema.sql',m.ddl);break
+case 'copy':navigator.clipboard.writeText(m.ddl).then(()=>toast('DDL copied')).catch(()=>toast('Use Download .sql to save the schema'));break
+case 'generate':m.imported='';m.ddl=base.ddl;m.version++;m.approved=false;log('Generated preview DDL v'+m.version);render();toast('New version generated from the sample schema');break
+case 'approve':if(m.pending){toast('Review the pending schema findings first');break}if(m.approved){toast('This version is already approved');break}m.approved=true;log('Approved DDL v'+m.version);render();toast('Preview DDL approved');break
+case 'dry':if(m.imported){modal('Offline DDL review','<p>Imported text is available for manual review. This preview cannot validate or apply an external SQL file.</p>');break}modal('Deployment dry run','<p>The example DDL matches the captured schema. No database changes are proposed.</p>'+summary([['Captured statements',statements.length],['New statements',0],['Destination',esc(m.target)]])+'<p class="sub">Local comparison against the example DDL only.</p>');break
+case 'stage':{const act=[m.cdc?'Stop replication':'Start replication','Validate row counts',m.cut?'Roll back to MySQL':'Cut over to Spanner'][page-4];modal(act+'?',`<p>This updates the local simulation only.${page===4&&m.cdc?' Stopping replication invalidates previous validation results.':''}</p>`,act,'stage');break}
+}}
