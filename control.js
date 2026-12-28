@@ -110,3 +110,24 @@ function overview(){return connections()+recent()+logs()}
 function bulkTools(){
 return `<section class="bulkTools"><div class="flex"><div><h2>Bulk data migration</h2><p class="sub">Parallel keyset + checkpoints · Batch size ${fmt(m.batch)} · ${m.workers} workers</p></div><div class="actions">${btn('checkpoints',expanded.size===4?'Collapse checkpoints':'Show checkpoints','table','outline')}${btn('startLoad','Start / resume bulk load','play','primary')}${btn('reset','Reset & restart','reset','outline')}</div></div></section>`
 }
+const indexNames={3:'customers.uq_customers_code(customer_code)',4:'customers.uq_customers_email(contact_email)',7:'features.uq_features_code(feature_code)',12:'orders.uq_orders_number_line(order_number)',15:'products.uq_products_sku(sku)'}
+const ruleNames=['SEQUENTIAL_PK_HOTSPOT','DATETIME_TIMEZONE','CASE_INSENSITIVE_KEY','LARGE_TABLE']
+function schema(){
+const list=findings.flatMap(([name,id],i)=>{
+const type=findingTypes[id][0]
+if(schemaFilter!=='All findings'&&type!==schemaFilter)return []
+const [note,advice]=[
+[`Leading PK column '${name.split('.')[1]}' (bigint) is sequential/monotonic.`,'After cutover avoid sequential key generation. Consider bit-reversed sequences, UUIDs or a hash prefix.'],
+['DATETIME has no time zone. Values are interpreted as UTC.','Confirm the application stores UTC.'],
+["Unique index column uses case-insensitive collation 'utf8mb4_0900_ai_ci'.","MySQL _ci collations treat ‘A’ and ‘a’ as equal. Spanner compares binary values. Check for case-variant duplicates."],
+['About 2,810,038 rows at assessment. Parallel keyset partitioning recommended.','Bulk loader uses parallel primary-key partitions and checkpoints.']][id]
+return [['F-'+String(i+1).padStart(4,'0'),badge(type),(indexNames[i]||name).replaceAll('.','.<wbr>').replaceAll('_','_<wbr>').replaceAll('(','<wbr>('),ruleNames[id].replaceAll('_','_<wbr>'),`${note}<p class="sub">${advice}</p>`,badge(m.pending&&id===0||m.pending&&id===2?'Pending':'Approved')]]
+})
+const tabs=`<div class="tabs">${btn('findings','Assessment','shield',schemaTab?'':'active')}${btn('ddl','GoogleSQL DDL','code',schemaTab?'active':'')}</div>`
+const report=`<div class="findings"><section class="tablebox"><div class="stack intro"><h2>Schema discovery & assessment</h2><div class="actions">${btn('discover','Discover from MySQL','db','primary')}${btn('import','Import DDL offline','code','outline')}${btn('review','Approve pending findings','check','outline')}</div><div class="flex"><span class="sub">Tables: 4 &nbsp;·&nbsp; Overall ${badge('Warning')} &nbsp;·&nbsp; Pending approvals: ${m.pending?7:0}</span><select id="findFilter" aria-label="Filter findings">${opt(['All findings','Warning','Convertible','Supported'],schemaFilter)}</select></div></div>${grid(['ID','Class','Object','Rule','Details & recommendation','Approval'],list)}</section></div>`
+const ddl=`<section class="stack sqlbox"><div class="flex"><h2>Cloud Spanner DDL (GoogleSQL) ${badge(m.approved?'Approved':'Pending')}</h2><div class="actions">${btn('copy','Copy','copy','outline')}${btn('sql','Download .sql','download','outline')}</div></div>
+<div class="actions">${btn('generate','Generate DDL','code','primary')}${btn('approve','Approve DDL','check','outline')}${btn('dry','Dry-run deploy','play','outline')}${btn('deploy','Deploy to Spanner','db','outline')}</div>
+<div class="sub"><b>Control plane snapshot</b> · Version v1 · Approved · Checksum: 6affc14eef3326c0 · Statements: 16<br><b>${m.imported?'Imported draft':'Captured Spanner schema'}</b> · v${m.version} · ${m.imported?esc(m.imported):'17 statements · 4 tables · 12 indexes · 1 additional constraint'}</div>
+<pre>${esc(m.ddl)}</pre></section>`
+return tabs+(schemaTab?ddl:report+ddl)
+}
