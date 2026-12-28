@@ -1,4 +1,4 @@
-name: CI/CD — Test, Verify Docker & Deploy to Oracle Cloud
+name: CI/CD — Test, Verify Docker & Deploy to Azure Container Apps
 
 on:
   pull_request:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       skip_deploy:
-        description: "Run all tests and Docker verification only (skip deploy)"
+        description: "Run all tests and Docker verification only (skip Azure deploy)"
         type: boolean
         default: false
 
@@ -68,7 +68,6 @@ jobs:
               if any(p.search(f) for p in forbidden_paths):
                   errors.append(f"Forbidden secret file tracked in git: {f}")
 
-          # Content patterns for accidental real credential commits
           secret_patterns = [
               ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
               ("Neon Realtime live secret", re.compile(r"nrt_live_1[A-Za-z0-9_-]{30,}")),
@@ -79,7 +78,6 @@ jobs:
               path = pathlib.Path(f)
               if not path.is_file() or path.suffix.lower() in skip_exts:
                   continue
-              # Allow synthetic unit-test fixtures
               if f.startswith("backend/tests/"):
                   continue
               text = path.read_text(encoding="utf-8", errors="ignore")
@@ -170,20 +168,17 @@ jobs:
 
           base = "http://127.0.0.1:18000"
 
-          # 1. Health check
           with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
               assert r.status == 200
               h = json.loads(r.read().decode())
               assert h["status"] == "ok", h
               assert h["execution_mode"] == "inline", h
 
-          # 2. Dashboard HTML + key static assets + OpenAPI docs
           for path in ("/", "/static/app.js", "/static/control.js", "/static/neon-realtime.bundle.js", "/docs", "/api/connections/info"):
               with urllib.request.urlopen(f"{base}{path}", timeout=5) as r:
                   assert r.status == 200, f"{path} returned {r.status}"
                   assert len(r.read()) > 0, f"{path} empty"
 
-          # 3. Verify uvicorn --proxy-headers produces https:// OAuth callback behind Caddy
           req = urllib.request.Request(
               f"{base}/api/connections/target/oauth/start",
               data=json.dumps({
@@ -218,118 +213,108 @@ jobs:
         run: docker rm -f thales-ci-smoke || true
 
   # ============================================================================
-  # 4. Deploy to Oracle Cloud Always Free VM (ONLY on Push after ALL Tests Pass)
+  # 4. Push Image to Free GHCR & Deploy to Azure Container Apps
+  #    (ONLY on Push to main/backend after ALL 3 Test Jobs Pass — NEVER on PR)
   # ============================================================================
-  deploy-oracle:
-    name: Deploy to Oracle Cloud
+  deploy-azure:
+    name: Deploy to Azure Container Apps
     runs-on: ubuntu-latest
     needs: [lint-and-security, unit-tests, docker-smoke-test]
     if: >-
       success() &&
       (
-        (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/backend')) ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
         (github.event_name == 'workflow_dispatch' && inputs.skip_deploy != true)
       )
+    permissions:
+      contents: read
+      packages: write
     concurrency:
-      group: deploy-oracle-prod
+      group: deploy-azure-prod
       cancel-in-progress: false
     environment:
       name: production
-      url: ${{ vars.SITE_URL }}
+      url: ${{ steps.verify.outputs.site_url }}
     steps:
-      - name: Validate Oracle Cloud deploy secrets
-        env:
-          OCI_HOST: ${{ secrets.OCI_HOST }}
-          OCI_USER: ${{ secrets.OCI_USER }}
-          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase GHCR image name
+        id: meta
         run: |
-          missing=""
-          [ -z "$OCI_HOST" ] && missing="$missing OCI_HOST"
-          [ -z "$OCI_USER" ] && missing="$missing OCI_USER"
-          [ -z "$OCI_SSH_KEY" ] && missing="$missing OCI_SSH_KEY"
-          if [ -n "$missing" ]; then
-            echo "::error::Missing required GitHub Actions secrets:$missing"
-            echo "Add them in GitHub -> Settings -> Secrets and variables -> Actions (see docs/ORACLE_CLOUD_CICD_DEPLOY.md)."
-            exit 1
-          fi
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          TAG="${GITHUB_SHA::12}"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "full_image=${IMAGE}:${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Deploy exact tested commit to Oracle Cloud VM via SSH
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push production image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Validate Azure deploy credentials
         env:
-          OCI_HOST: ${{ secrets.OCI_HOST }}
-          OCI_USER: ${{ secrets.OCI_USER }}
-          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
-          OCI_SSH_PORT: ${{ secrets.OCI_SSH_PORT || '22' }}
-          OCI_APP_DIR: ${{ vars.OCI_APP_DIR || '~/Thales_Migration' }}
-          DEPLOY_BRANCH: ${{ github.ref_name }}
-          DEPLOY_SHA: ${{ github.sha }}
+          AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS }}
         run: |
-          trap 'rm -f ~/.ssh/oci_deploy_key' EXIT
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$OCI_SSH_KEY" > ~/.ssh/oci_deploy_key
-          chmod 600 ~/.ssh/oci_deploy_key
-
-          ssh -i ~/.ssh/oci_deploy_key \
-              -p "$OCI_SSH_PORT" \
-              -o StrictHostKeyChecking=accept-new \
-              -o BatchMode=yes \
-              -o ServerAliveInterval=15 \
-              "${OCI_USER}@${OCI_HOST}" \
-              "DEPLOY_BRANCH='${DEPLOY_BRANCH}' DEPLOY_SHA='${DEPLOY_SHA}' OCI_APP_DIR='${OCI_APP_DIR}' bash -s" <<'REMOTE'
-          set -euo pipefail
-
-          eval APP_DIR="$OCI_APP_DIR"
-          if [ ! -d "$APP_DIR/.git" ]; then
-            echo "ERROR: Git repository not found at $APP_DIR. Run backend/scripts/setup_oracle_vm.sh first."
+          if [ -z "$AZURE_CREDENTIALS" ]; then
+            echo "::error::Missing required GitHub Secret: AZURE_CREDENTIALS"
+            echo "See docs/AZURE_CONTAINER_APPS_CICD.md to configure Azure deployment."
             exit 1
           fi
 
-          cd "$APP_DIR"
-          if [ ! -f "backend/.env" ]; then
-            echo "ERROR: backend/.env not found on VM. Create it with your Neon credentials first."
-            exit 1
-          fi
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
 
-          echo "==> Fetching commit ${DEPLOY_SHA} (${DEPLOY_BRANCH})..."
-          git fetch --prune origin
-          git checkout -B "${DEPLOY_BRANCH}" "origin/${DEPLOY_BRANCH}"
-          git reset --hard "${DEPLOY_SHA}"
+      - name: Deploy tested image to Azure Container Apps
+        env:
+          AZ_RG: ${{ vars.AZURE_RESOURCE_GROUP || 'thales-migration-rg' }}
+          AZ_APP: ${{ vars.AZURE_CONTAINER_APP || 'thales-migration-api' }}
+          FULL_IMAGE: ${{ steps.meta.outputs.full_image }}
+        run: |
+          az extension add --name containerapp --upgrade --yes
+          echo "==> Deploying ${FULL_IMAGE} to Azure Container App '${AZ_APP}' (${AZ_RG})..."
+          az containerapp update \
+            --name "${AZ_APP}" \
+            --resource-group "${AZ_RG}" \
+            --image "${FULL_IMAGE}" \
+            --revision-suffix "sha-${GITHUB_SHA::8}"
 
-          cd backend
-          echo "==> Rebuilding & restarting Oracle Cloud stack (api + caddy)..."
-          docker compose -f docker-compose.oracle.yml up -d --build --remove-orphans
-
-          echo "==> Waiting for healthy API container..."
-          healthy=0
-          for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:8000/health > /tmp/deploy_health.json 2>/dev/null; then
-              healthy=1
-              break
-            fi
-            sleep 2
-          done
-
-          if [ "$healthy" -ne 1 ]; then
-            echo "ERROR: API failed health check after deployment!"
-            docker compose -f docker-compose.oracle.yml logs --tail=80 api caddy || true
-            exit 1
-          fi
-
-          echo "==> Health check passed:"
-          cat /tmp/deploy_health.json
+      - name: Verify live HTTPS health endpoint
+        id: verify
+        env:
+          AZ_RG: ${{ vars.AZURE_RESOURCE_GROUP || 'thales-migration-rg' }}
+          AZ_APP: ${{ vars.AZURE_CONTAINER_APP || 'thales-migration-api' }}
+        run: |
+          FQDN="$(az containerapp show --name "${AZ_APP}" --resource-group "${AZ_RG}" --query properties.configuration.ingress.fqdn -o tsv)"
+          SITE_URL="https://${FQDN}"
+          echo "site_url=${SITE_URL}" >> "$GITHUB_OUTPUT"
+          echo "==> Verifying ${SITE_URL}/health ..."
+          curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "${SITE_URL}/health"
           echo ""
-          docker compose -f docker-compose.oracle.yml ps
-          docker image prune -f >/dev/null 2>&1 || true
-          REMOTE
-
-          rm -f ~/.ssh/oci_deploy_key
-
-      - name: Verify live public HTTPS endpoint (if SITE_URL variable is set)
-        if: ${{ vars.SITE_URL != '' }}
-        env:
-          SITE_URL: ${{ vars.SITE_URL }}
-        run: |
-          url="${SITE_URL%/}/health"
-          echo "Verifying public endpoint: $url"
-          curl -fsS --retry 5 --retry-delay 3 "$url"
-          echo ""
+          {
+            echo "### Deployed to Azure Container Apps"
+            echo "- **Live URL:** ${SITE_URL}"
+            echo "- **Health Check:** ${SITE_URL}/health"
+            echo "- **Image:** \`${{ steps.meta.outputs.full_image }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

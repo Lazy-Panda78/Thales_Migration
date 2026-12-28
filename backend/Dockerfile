@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 
+LABEL org.opencontainers.image.source="https://github.com/Lazy-Panda78/Thales_Migration" \
+      org.opencontainers.image.description="Thales MySQL to Cloud Spanner Migration Control Plane"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
