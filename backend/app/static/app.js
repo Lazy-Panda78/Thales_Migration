@@ -336,9 +336,10 @@ function render(force = false) {
   const changed = renderedPage !== page
   const top = changed ? 0 : pane.scrollTop
   if (changed) {
-    const previous = $('aside [aria-current="page"]')
-    previous?.removeAttribute('aria-current')
-    previous?.classList.remove('active')
+    document.querySelectorAll('aside button.active, aside [aria-current="page"]').forEach(el => {
+      el.removeAttribute('aria-current')
+      el.classList.remove('active')
+    })
     const next = $('aside [data-do="page' + page + '"]')
     if (next) {
       next.classList.add('active')
