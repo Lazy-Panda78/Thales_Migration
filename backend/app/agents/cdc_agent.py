@@ -133,7 +133,17 @@ def build_table_specs(
     table_mappings = (ddl_artifact or {}).get("table_mappings") or {}
     if table_mappings:
         # Preserve topological parent-first FK order (JSONB in Postgres does not preserve dict key order)
-        ordered_names = list((ddl_artifact or {}).get("table_order") or [])
+        ordered_names: list[str] = []
+        for lvl in (ddl_artifact or {}).get("load_levels") or []:
+            if isinstance(lvl, (list, tuple)):
+                for name in lvl:
+                    if name not in ordered_names:
+                        ordered_names.append(name)
+            elif isinstance(lvl, str) and lvl not in ordered_names:
+                ordered_names.append(lvl)
+        for name in (ddl_artifact or {}).get("table_order") or []:
+            if name not in ordered_names:
+                ordered_names.append(name)
         for k in table_mappings.keys():
             if k not in ordered_names:
                 ordered_names.append(k)
@@ -462,7 +472,9 @@ class _PollingSnapshotCdcStream:
         table_mappings = self._ddl_artifact.get("table_mappings") or {}
         for tname, spec in self._specs.items():
             snap = self._snapshot_table(spec)
-            # Zero-gap handoff from bulk load: exclude rows not yet present on target so cycle 1 catches them up
+            # Zero-gap handoff from bulk load / paused CDC:
+            # 1) Exclude source rows not yet present on target so cycle 1 emits INSERT (parent-first).
+            # 2) Seed extra target-only PKs so cycle 1 emits DELETE (child-first) for rows deleted during pause.
             if self._target is not None and len(snap) <= 20000:
                 try:
                     tmap = table_mappings.get(tname) or {}
@@ -470,7 +482,10 @@ class _PollingSnapshotCdcStream:
                     pk_types = [col_types.get(p, "INT64") for p in spec.pk]
                     tgt_rows = self._target.fetch_range(tname, spec.pk, spec.pk, pk_types)
                     tgt_pks = {tuple(r) for r in tgt_rows}
+                    src_pks = set(snap.keys())
                     snap = {pk: val for pk, val in snap.items() if pk in tgt_pks}
+                    for stale_pk in tgt_pks - src_pks:
+                        snap[stale_pk] = ("__target_only__", dict(zip(spec.pk, stale_pk)))
                 except Exception:  # noqa: BLE001
                     pass
             self._state[tname] = snap
@@ -501,15 +516,31 @@ class _PollingSnapshotCdcStream:
             lf, lp, lsn = self._watermark()
             now_ts = time.time()
             any_change = False
+            # Snapshot child-first so a concurrent parent+child INSERT never observes child without parent
             next_state: dict[str, dict[tuple[Any, ...], tuple[str, dict[str, Any]]]] = {}
+            for tname in reversed(table_order):
+                next_state[tname] = self._snapshot_table(self._specs[tname])
+
+            # If any parent table shows deletions, re-snapshot child tables so a concurrent
+            # child+parent DELETE never emits parent DELETE without its child DELETE first
+            if len(table_order) > 1:
+                earliest_del_idx: int | None = None
+                for idx, tname in enumerate(table_order[:-1]):
+                    prev_pks = self._state.get(tname, {})
+                    curr_pks = next_state[tname]
+                    if any(pk not in curr_pks for pk in prev_pks):
+                        earliest_del_idx = idx
+                        break
+                if earliest_del_idx is not None:
+                    for tname in table_order[earliest_del_idx + 1:]:
+                        next_state[tname] = self._snapshot_table(self._specs[tname])
+
             deletes_pending: list[tuple[str, list[dict[str, Any]]]] = []
 
-            # 1. Emit INSERTs and UPDATEs in parent-first order
+            # 1. Emit INSERTs and UPDATEs in parent-first FK order
             for tname in table_order:
-                spec = self._specs[tname]
                 prev = self._state.get(tname, {})
-                curr = self._snapshot_table(spec)
-                next_state[tname] = curr
+                curr = next_state[tname]
 
                 inserts: list[dict[str, Any]] = []
                 updates: list[dict[str, Any]] = []

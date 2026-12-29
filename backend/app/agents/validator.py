@@ -77,8 +77,16 @@ class ValidationAgent:
         tol = cfg.validation_float_rel_tolerance
 
         table_mappings: dict[str, dict[str, Any]] = ddl_artifact.get("table_mappings", {})
+        ordered_names: list[str] = []
+        for lvl in ddl_artifact.get("load_levels") or []:
+            for t in (lvl if isinstance(lvl, (list, tuple)) else [lvl]):
+                if t in table_mappings and t not in ordered_names:
+                    ordered_names.append(t)
+        for t in table_mappings:
+            if t not in ordered_names:
+                ordered_names.append(t)
         filter_set = {t.lower() for t in tables_filter} if tables_filter else None
-        selected = [t for t in table_mappings if filter_set is None or t.lower() in filter_set]
+        selected = [t for t in ordered_names if filter_set is None or t.lower() in filter_set]
 
         started = time.monotonic()
         log_event(

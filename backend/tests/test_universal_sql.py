@@ -215,16 +215,96 @@ def test_universal_polling_cdc_insert_update_delete(tmp_path: Path):
     assert _parse_log_pos("0/24D45D0") == 0x24D45D0
     assert _parse_log_pos("12345") == 12345
 
-    # Verify build_table_specs enforces topological table_order even when JSONB reorders table_mappings keys
+    # Verify build_table_specs enforces topological load_levels (real DDL artifact key)
+    # even when Postgres JSONB reorders table_mappings keys by key length ("orders" before "customers")
     from app.agents.cdc_agent import build_table_specs as _bts
     ordered_specs = _bts({
-        "table_order": ["customers", "orders"],
+        "load_levels": [["customers", "features"], ["products"], ["orders"]],
         "table_mappings": {
             "orders": {"primary_key": ["order_id"], "columns": [{"name": "order_id", "conversion": "int", "nullable": False}]},
+            "features": {"primary_key": ["feature_id"], "columns": [{"name": "feature_id", "conversion": "int", "nullable": False}]},
+            "products": {"primary_key": ["product_id"], "columns": [{"name": "product_id", "conversion": "int", "nullable": False}]},
             "customers": {"primary_key": ["customer_id"], "columns": [{"name": "customer_id", "conversion": "int", "nullable": False}]},
         },
     })
-    assert list(ordered_specs.keys()) == ["customers", "orders"]
+    assert list(ordered_specs.keys()) == ["customers", "features", "products", "orders"]
+
+    # Also verify parent->child FK ordering in _PollingSnapshotCdcStream for:
+    # 1) baseline catchup (missing target rows inserted parent-first, stale target-only rows deleted child-first)
+    # 2) live parent+child INSERT -> UPDATE -> child+parent DELETE
+    fk_db = tmp_path / "cdc_fk.sqlite3"
+    c_fk = sqlite3.connect(str(fk_db))
+    c_fk.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE parents (parent_id INTEGER PRIMARY KEY, name VARCHAR(64) NOT NULL);
+        CREATE TABLE children (child_id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parents(parent_id), label VARCHAR(64) NOT NULL);
+        INSERT INTO parents VALUES (1, 'p1'), (2, 'p2_missing_on_tgt');
+        INSERT INTO children VALUES (10, 1, 'c1'), (20, 2, 'c2_missing_on_tgt');
+        """
+    )
+    c_fk.commit()
+    c_fk.close()
+    fk_src = SQLiteSource(str(fk_db))
+    fk_tgt = FakeTarget()
+    try:
+        fk_inv = SchemaDiscoveryAgent().discover(fk_src, exact_counts=True)
+        fk_ddl = DDLTransformerAgent().transform(fk_inv)
+        # Scramble table_mappings order just like Postgres JSONB does (children before parents)
+        fk_ddl["table_mappings"] = {
+            "children": fk_ddl["table_mappings"]["children"],
+            "parents": fk_ddl["table_mappings"]["parents"],
+        }
+        from app.agents.schema_deployer import SchemaDeployerAgent
+        SchemaDeployerAgent().deploy(fk_tgt, fk_ddl)
+        # Target has (1, 10) plus a stale orphan-to-be pair (99, 990) deleted on source during pause,
+        # and is missing (2, 20) inserted on source during bulk/pause.
+        fk_tgt.write_rows("parents", ["parent_id", "name"], [[1, "p1"], [99, "stale_p"]])
+        fk_tgt.write_rows("children", ["child_id", "parent_id", "label"], [[10, 1, "c1"], [990, 99, "stale_c"]])
+
+        seen_events: list[tuple[str, str, Any]] = []
+        stop_fk = {"stop": False}
+
+        def mutate_fk():
+            time.sleep(0.5)
+            cx = sqlite3.connect(str(fk_db))
+            cx.execute("PRAGMA foreign_keys = ON")
+            cx.execute("INSERT INTO parents VALUES (3, 'p3_live')")
+            cx.execute("INSERT INTO children VALUES (30, 3, 'c3_live')")
+            cx.commit()
+            time.sleep(0.45)
+            cx.execute("DELETE FROM children WHERE child_id = 30")
+            cx.execute("DELETE FROM parents WHERE parent_id = 3")
+            cx.commit()
+            cx.close()
+            time.sleep(0.5)
+            stop_fk["stop"] = True
+
+        t_fk = threading.Thread(target=mutate_fk, daemon=True)
+        t_fk.start()
+        from app.agents.cdc_agent import _PollingSnapshotCdcStream, build_table_specs
+        fk_specs = build_table_specs(fk_ddl)
+        assert list(fk_specs.keys()) == ["parents", "children"]
+        fk_stream = _PollingSnapshotCdcStream(
+            source=fk_src, specs=fk_specs, target=fk_tgt, ddl_artifact=fk_ddl,
+            poll_interval=0.2, should_stop=lambda: stop_fk["stop"],
+        )
+        fk_summary = CDCAgent().run(
+            fk_tgt, fk_src, ddl_artifact=fk_ddl, event_stream=fk_stream,
+            should_stop=lambda: stop_fk["stop"],
+            on_event=lambda op, tbl, pk: seen_events.append((op, tbl, pk)),
+        )
+        t_fk.join(timeout=4)
+        assert fk_summary["dlq_count"] == 0
+        # Parent inserts MUST precede child inserts; child deletes MUST precede parent deletes
+        assert seen_events.index(("INSERT", "parents", (2,))) < seen_events.index(("INSERT", "children", (20,)))
+        assert seen_events.index(("DELETE", "children", (990,))) < seen_events.index(("DELETE", "parents", (99,)))
+        assert seen_events.index(("INSERT", "parents", (3,))) < seen_events.index(("INSERT", "children", (30,)))
+        assert seen_events.index(("DELETE", "children", (30,))) < seen_events.index(("DELETE", "parents", (3,)))
+        assert set(fk_tgt.tables["parents"].keys()) == {(1,), (2,)}
+        assert set(fk_tgt.tables["children"].keys()) == {(10,), (20,)}
+    finally:
+        fk_src.close()
 
     db_file = tmp_path / "cdc_demo.sqlite3"
     con = sqlite3.connect(str(db_file))
