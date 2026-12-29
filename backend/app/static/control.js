@@ -179,7 +179,8 @@ function foldPlane() {
 
 function connections() {
   const info = appState.connInfo || {}
-  const src = info.source || {}
+  const baseSrc = info.source || {}
+  const src = appState.draftSource ? { ...baseSrc, ...appState.draftSource } : baseSrc
   const tgt = info.target || {}
   const store = info.state_store || {}
   const authMode = appState.draftAuthMode || tgt.auth_mode || 'oauth_manual'
@@ -253,8 +254,8 @@ function connections() {
           <label>Port<input type="number" name="port" value="${esc(portVal)}" min="0" max="65535" ${isSqlite ? '' : 'required'}></label>
         </div>
         <div class="pair">
-          <label>Username<input type="text" name="user" value="${esc(src.engine === srcEngine ? (src.user || '') : ed.user)}" placeholder="${esc(ed.user)}" ${isSqlite ? '' : 'required'}></label>
-          <label>Password<input type="password" name="password" value="" placeholder="${src.has_password ? '•••••• (saved — leave blank to keep)' : 'Enter password'}"></label>
+          <label>Username<input type="text" name="user" value="${esc(appState.draftSource?.user ?? (baseSrc.engine === srcEngine ? (baseSrc.user || '') : ed.user))}" placeholder="${esc(ed.user)}" ${isSqlite ? '' : 'required'}></label>
+          <label>Password<input type="password" name="password" value="${esc(appState.draftSourcePassword || '')}" placeholder="${baseSrc.has_password ? '•••••• (saved — leave blank to keep)' : 'Enter password'}"></label>
         </div>
       </div>
       <div class="flex aligned">

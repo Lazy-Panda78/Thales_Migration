@@ -64,6 +64,11 @@ const appState = {
   realtimeUrl: null,
   lastSync: null,
   draftAuthMode: null,
+  draftSourceEngine: null,
+  draftSource: null,
+  draftSourcePassword: '',
+  draftTarget: null,
+  formsDirty: false,
   lastSrcTest: null,
   lastTgtTest: null,
   deferIndexes: false,
@@ -326,6 +331,7 @@ function table() {
 /* ------------------------------------------------------------------ Render + Safe Form Preservation */
 function isUserEditing() {
   if ($('#modal')?.open) return true
+  if (appState.formsDirty && (page === 0 || page === 1)) return true
   const ae = document.activeElement
   if (!ae) return false
   return Boolean(ae.closest('#srcForm, #dstForm') || ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName))
@@ -406,6 +412,12 @@ const closeModal = () => $('#modal')?.close()
 
 function go(i) {
   const drawer = document.body.classList.contains('open')
+  if (i !== page) {
+    appState.formsDirty = false
+    appState.draftSource = null
+    appState.draftSourcePassword = ''
+    appState.draftTarget = null
+  }
   page = i
   closeModal()
   closeDrawer()
@@ -985,11 +997,10 @@ async function setAction(a, el = null) {
         const res = await api('/api/connections/source/parse-uri', { method: 'POST', body: { uri: rawUri } })
         const c = res.config || {}
         appState.draftSourceEngine = c.engine || 'mysql'
-        appState.connInfo = appState.connInfo || {}
-        appState.connInfo.source = { ...(appState.connInfo.source || {}), ...c }
+        appState.draftSource = { ...c }
+        appState.draftSourcePassword = c.password || ''
+        appState.formsDirty = true
         render(true)
-        const f = $('#srcForm')
-        if (f && c.password && f.elements.password) f.elements.password.value = c.password
         toast(`Parsed ${c.engine} connection URL — click Test Connection or Save Source`)
         break
       }
@@ -1010,12 +1021,17 @@ async function setAction(a, el = null) {
         const dbName = el?.dataset?.db
         const inp = $('#srcForm')?.elements?.database
         if (inp && dbName) inp.value = dbName
+        if (appState.draftSource) appState.draftSource.database = dbName
+        appState.formsDirty = true
         closeModal()
         toast('Selected database: ' + dbName)
         break
       }
       case 'testSrc': {
         const payload = readSourceForm()
+        appState.draftSource = { ...(appState.draftSource || {}), ...payload }
+        if (payload?.password) appState.draftSourcePassword = payload.password
+        appState.formsDirty = true
         toast(`Testing ${payload?.engine || 'SQL'} connection…`)
         appState.lastSrcTest = await api('/api/connections/source/test', { method: 'POST', body: payload })
         render(true)
@@ -1026,6 +1042,9 @@ async function setAction(a, el = null) {
         const payload = readSourceForm()
         await api('/api/connections/source', { method: 'PUT', body: payload })
         appState.draftSourceEngine = null
+        appState.draftSource = null
+        appState.draftSourcePassword = ''
+        appState.formsDirty = false
         await loadConnections()
         render(true)
         toast('Source SQL connection saved')
@@ -1033,6 +1052,7 @@ async function setAction(a, el = null) {
       }
       case 'testDst': {
         const payload = readTargetForm()
+        appState.formsDirty = true
         toast('Testing Cloud Spanner connection…')
         appState.lastTgtTest = await api('/api/connections/target/test', { method: 'POST', body: payload })
         render(true)
@@ -1042,6 +1062,7 @@ async function setAction(a, el = null) {
       case 'saveDst': {
         const payload = readTargetForm()
         await api('/api/connections/target', { method: 'PUT', body: payload })
+        appState.formsDirty = false
         await loadConnections()
         render(true)
         toast('Target Cloud Spanner connection saved')
@@ -1356,9 +1377,19 @@ document.addEventListener('change', async e => {
     schemaFilter = el.value
     morph(() => { render(true); $('#findFilter')?.focus({ preventScroll: true }) })
   } else if (el.id === 'srcEngine') {
+    const cur = readSourceForm() || {}
     appState.draftSourceEngine = el.value
+    appState.draftSource = { ...cur, engine: el.value, port: undefined, schema_name: undefined }
+    appState.formsDirty = true
     appState.lastSrcTest = null
     render(true)
+  } else if (el.closest('#srcForm')) {
+    const cur = readSourceForm() || {}
+    appState.draftSource = cur
+    if (cur.password) appState.draftSourcePassword = cur.password
+    appState.formsDirty = true
+  } else if (el.closest('#dstForm')) {
+    appState.formsDirty = true
   } else if (el.id === 'authMode') {
     appState.draftAuthMode = el.value
     const m = el.value
@@ -1388,7 +1419,9 @@ document.addEventListener('change', async e => {
 })
 
 document.addEventListener('focusout', () => {
-  if (deferredRender && !isUserEditing()) render(true)
+  setTimeout(() => {
+    if (deferredRender && !isUserEditing()) render(true)
+  }, 180)
 })
 
 document.addEventListener('submit', e => {
@@ -1398,6 +1431,16 @@ document.addEventListener('submit', e => {
 
 document.addEventListener('input', e => {
   if (e.target.id === 'query') search(e.target.value)
+  else if (e.target.closest('#srcForm')) {
+    appState.formsDirty = true
+    const cur = readSourceForm()
+    if (cur) {
+      appState.draftSource = cur
+      if (e.target.name === 'password') appState.draftSourcePassword = e.target.value
+    }
+  } else if (e.target.closest('#dstForm')) {
+    appState.formsDirty = true
+  }
 })
 
 document.addEventListener('keydown', e => {
@@ -1464,6 +1507,10 @@ $('#modal').addEventListener('submit', async e => {
       case 'defaults':
         await api('/api/connections/reset', { method: 'POST' })
         appState.draftSourceEngine = null
+        appState.draftSource = null
+        appState.draftSourcePassword = ''
+        appState.draftTarget = null
+        appState.formsDirty = false
         appState.draftAuthMode = null
         appState.lastSrcTest = null
         appState.lastTgtTest = null
