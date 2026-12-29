@@ -199,7 +199,7 @@ function route() {
 
   return `<section class="route">
     <div class="flow">
-      <button data-do="connections">${mysql}<span><small>MySQL 8.0</small><b>${esc(srcDb)}</b></span></button>
+      <button data-do="connections">${mysql}<span><small>${esc(appState.connInfo?.source?.engine_label || 'Universal SQL')}</small><b>${esc(srcDb)}</b></span></button>
       <div class="line">${ic('arrow', 20)}</div>
       <button data-do="connections">${spanner}<span><small>Google Cloud Spanner</small><b>${esc(tgtDb)}</b></span></button>
       ${btn('switch', '', 'down', '', 'Select migration')}
@@ -766,13 +766,16 @@ function readSourceForm() {
   const f = $('#srcForm')
   if (!f) return null
   const fd = new FormData(f)
+  const engine = String(fd.get('engine') || appState.draftSourceEngine || 'mysql').trim()
   const payload = {
-    host: String(fd.get('host') || '').trim(),
-    port: Number(fd.get('port') || 3306),
-    user: String(fd.get('user') || '').trim(),
+    engine,
+    host: engine === 'sqlite' ? 'local' : String(fd.get('host') || '').trim(),
+    port: engine === 'sqlite' ? 0 : Number(fd.get('port') || 3306),
+    user: engine === 'sqlite' ? '' : String(fd.get('user') || '').trim(),
     database: String(fd.get('database') || '').trim(),
-    ssl_enabled: f.elements.ssl_enabled.checked,
-    ssl_ca: String(fd.get('ssl_ca') || '').trim() || null,
+    schema_name: String(fd.get('schema_name') || '').trim() || undefined,
+    ssl_enabled: engine === 'sqlite' ? false : Boolean(f.elements.ssl_enabled?.checked),
+    ssl_ca: engine === 'sqlite' ? null : (String(fd.get('ssl_ca') || '').trim() || null),
   }
   const pwd = String(fd.get('password') || '')
   if (pwd) payload.password = pwd
@@ -957,13 +960,27 @@ async function setAction(a, el = null) {
         break
 
       /* ---------------- Connections ---------------- */
+      case 'parseUri': {
+        const rawUri = $('#srcUriInput')?.value?.trim()
+        if (!rawUri) { toast('Paste a SQL connection URL first'); break }
+        const res = await api('/api/connections/source/parse-uri', { method: 'POST', body: { uri: rawUri } })
+        const c = res.config || {}
+        appState.draftSourceEngine = c.engine || 'mysql'
+        appState.connInfo = appState.connInfo || {}
+        appState.connInfo.source = { ...(appState.connInfo.source || {}), ...c }
+        render(true)
+        const f = $('#srcForm')
+        if (f && c.password && f.elements.password) f.elements.password.value = c.password
+        toast(`Parsed ${c.engine} connection URL — click Test Connection or Save Source`)
+        break
+      }
       case 'loadDB': {
         const payload = readSourceForm()
-        toast('Listing MySQL databases…')
+        toast('Listing source databases…')
         const res = await api('/api/connections/source/databases', { method: 'POST', body: payload })
         if (!res.ok) throw new Error(res.error || 'Could not list databases')
         modal(
-          'Source MySQL Databases',
+          'Source Databases',
           res.databases.length
             ? '<div class="resultlist">' + res.databases.map(d => `<button type="button" data-do="chooseDB" data-db="${esc(d)}">${ic('db', 18)}${esc(d)}</button>`).join('') + '</div>'
             : '<p>No user databases found.</p>'
@@ -980,18 +997,19 @@ async function setAction(a, el = null) {
       }
       case 'testSrc': {
         const payload = readSourceForm()
-        toast('Testing MySQL connection…')
+        toast(`Testing ${payload?.engine || 'SQL'} connection…`)
         appState.lastSrcTest = await api('/api/connections/source/test', { method: 'POST', body: payload })
         render(true)
-        toast(appState.lastSrcTest.ok ? 'MySQL connected!' : 'MySQL test failed')
+        toast(appState.lastSrcTest.ok ? 'Source database connected!' : 'Source connection test failed')
         break
       }
       case 'saveSrc': {
         const payload = readSourceForm()
         await api('/api/connections/source', { method: 'PUT', body: payload })
+        appState.draftSourceEngine = null
         await loadConnections()
         render(true)
-        toast('Source MySQL connection saved')
+        toast('Source SQL connection saved')
         break
       }
       case 'testDst': {
@@ -1050,13 +1068,30 @@ async function setAction(a, el = null) {
       /* ---------------- Schema & DDL ---------------- */
       case 'discover':
         if (!id) throw new Error('Select a migration first')
-        toast('Discovering schema from MySQL…')
+        toast('Discovering schema from source SQL database…')
         await api(`/api/migrations/${id}/discover-schema`, { method: 'POST', body: { sync: true } })
         await refreshActiveMigration(true)
         toast('Schema discovered & compatibility assessed')
         break
       case 'import':
-        modal('Import MySQL DDL Offline', '<p class="sub">Upload a <code>.sql</code> file or paste MySQL DDL to run offline SQLGlot schema discovery and 35-rule compatibility assessment.</p><input type="file" id="importFile" accept=".sql,.txt"><textarea name="sqlDraft" aria-label="MySQL DDL" placeholder="CREATE TABLE ..." rows="8" required></textarea>', 'Run Offline Discovery', 'import')
+        modal(
+          'Import SQL DDL Offline (Universal Dialect)',
+          '<p class="sub">Upload a <code>.sql</code> file or paste DDL from <b>MySQL, MariaDB, PostgreSQL, SQLite, SQL Server (T-SQL), Oracle, BigQuery, or Snowflake</b>.</p>'
+          + '<label>Source SQL Dialect<select name="dialect">'
+          + '<option value="mysql">MySQL / MariaDB</option>'
+          + '<option value="postgres">PostgreSQL</option>'
+          + '<option value="sqlite">SQLite</option>'
+          + '<option value="tsql">Microsoft SQL Server (T-SQL)</option>'
+          + '<option value="oracle">Oracle SQL</option>'
+          + '<option value="bigquery">Google BigQuery</option>'
+          + '<option value="snowflake">Snowflake</option>'
+          + '<option value="auto">Auto-detect (ANSI SQL)</option>'
+          + '</select></label>'
+          + '<input type="file" id="importFile" accept=".sql,.txt">'
+          + '<textarea name="sqlDraft" aria-label="SQL DDL" placeholder="CREATE TABLE ..." rows="8" required></textarea>',
+          'Run Offline Discovery',
+          'import'
+        )
         break
       case 'review':
         if (!id) throw new Error('Select a migration first')
@@ -1301,6 +1336,10 @@ document.addEventListener('change', async e => {
   } else if (el.id === 'findFilter') {
     schemaFilter = el.value
     morph(() => { render(true); $('#findFilter')?.focus({ preventScroll: true }) })
+  } else if (el.id === 'srcEngine') {
+    appState.draftSourceEngine = el.value
+    appState.lastSrcTest = null
+    render(true)
   } else if (el.id === 'authMode') {
     appState.draftAuthMode = el.value
     const m = el.value
@@ -1405,6 +1444,7 @@ $('#modal').addEventListener('submit', async e => {
       }
       case 'defaults':
         await api('/api/connections/reset', { method: 'POST' })
+        appState.draftSourceEngine = null
         appState.draftAuthMode = null
         appState.lastSrcTest = null
         appState.lastTgtTest = null
@@ -1415,8 +1455,8 @@ $('#modal').addEventListener('submit', async e => {
         return
       case 'import':
         if (!id) throw new Error('Select a migration first')
-        toast('Running offline SQLGlot discovery…')
-        await api(`/api/migrations/${id}/discover-schema`, { method: 'POST', body: { ddl_text: data.sqlDraft, sync: true } })
+        toast(`Running offline SQLGlot discovery (${data.dialect || 'mysql'})…`)
+        await api(`/api/migrations/${id}/discover-schema`, { method: 'POST', body: { ddl_text: data.sqlDraft, dialect: data.dialect || 'mysql', sync: true } })
         closeModal()
         await refreshActiveMigration(true)
         toast('Offline DDL discovered & assessed')

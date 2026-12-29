@@ -11,10 +11,29 @@ CdcStreamFactory = Callable[..., Any]
 
 
 def _default_source(migration_options: dict[str, Any]) -> Any:
-    from app.connectors.mysql_client import MySQLSource
-    from app.services.connection_store import get_effective_source_config
+    from app.services.connection_store import get_effective_source_config, normalize_source_engine
 
     cfg = get_effective_source_config(overrides=migration_options)
+    engine = normalize_source_engine(cfg.get("engine"))
+    if engine == "postgresql":
+        from app.connectors.postgres_client import PostgresSource
+
+        return PostgresSource.from_config(cfg)
+    if engine == "sqlite":
+        from app.connectors.sqlite_client import SQLiteSource
+
+        return SQLiteSource.from_config(cfg)
+    if engine == "mssql":
+        from app.connectors.mssql_client import MSSQLSource
+
+        return MSSQLSource.from_config(cfg)
+    if engine == "oracle":
+        from app.connectors.oracle_client import OracleSource
+
+        return OracleSource.from_config(cfg)
+
+    from app.connectors.mysql_client import MySQLSource
+
     return MySQLSource.from_config(cfg)
 
 

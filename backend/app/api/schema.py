@@ -21,7 +21,8 @@ class DiscoverRequest(BaseModel):
     include_tables: list[str] | None = None
     exclude_tables: list[str] | None = None
     exact_counts: bool = False
-    ddl_text: str | None = None  # optional offline discovery from pasted MySQL DDL
+    ddl_text: str | None = None  # optional offline discovery from pasted SQL DDL (any dialect)
+    dialect: str | None = None  # mysql | postgres | sqlite | tsql | oracle | mariadb | bigquery | snowflake | auto
     sync: bool = True
 
 

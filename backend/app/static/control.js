@@ -140,7 +140,7 @@ function controlPlane() {
   <div id="planeContent" class="reveal" ${open ? '' : 'inert'}>
     <div class="clip"><div class="planeInside">
       <div class="planeIntro">
-        <div><h2>Thales Enterprise DB Migration Control Plane</h2><p class="sub">MySQL 8.0 → Google Cloud Spanner · Deterministic rule-based orchestrator</p></div>
+        <div><h2>Thales Enterprise DB Migration Control Plane</h2><p class="sub">${esc(appState.connInfo?.source?.engine_label || 'Universal SQL')} → Google Cloud Spanner · Deterministic rule-based orchestrator</p></div>
         ${btn('stream', sseText, 'pulse', sseCls, 'Live Server-Sent Events connection status')}
       </div>
       <ol class="workflow" aria-label="Migration stages">${progress}</ol>
@@ -183,8 +183,32 @@ function connections() {
   const tgt = info.target || {}
   const store = info.state_store || {}
   const authMode = appState.draftAuthMode || tgt.auth_mode || 'oauth_manual'
+  const srcEngine = appState.draftSourceEngine || src.engine || 'mysql'
   const srcTest = appState.lastSrcTest
   const tgtTest = appState.lastTgtTest
+
+  const engineOptions = [
+    ['mysql', 'MySQL 8.0 (Workbench / Cloud / OCI / RDS / Azure)'],
+    ['mariadb', 'MariaDB'],
+    ['postgresql', 'PostgreSQL (Local / Neon / Supabase / RDS / Cloud SQL / Azure)'],
+    ['sqlite', 'SQLite (.db / .sqlite3 local file)'],
+    ['mssql', 'Microsoft SQL Server / Azure SQL (MSSQL)'],
+    ['oracle', 'Oracle Database'],
+  ]
+  const engineDefaults = {
+    mysql: { port: 3306, user: 'root', schema: '', dbPlaceholder: 'b2b_software_migration', hint: 'Supports local MySQL Workbench, Oracle Cloud, Azure, AWS RDS, GCP Cloud SQL, and MariaDB with real-time binlog CDC.' },
+    mariadb: { port: 3306, user: 'root', schema: '', dbPlaceholder: 'app_db', hint: 'Supports MariaDB 10.x/11.x with MySQL-compatible schema discovery, bulk load, validation, and binlog CDC.' },
+    postgresql: { port: 5432, user: 'postgres', schema: 'public', dbPlaceholder: 'neondb', hint: 'Supports PostgreSQL (Neon, Supabase, RDS, Cloud SQL, Azure, CockroachDB, local). Uses psycopg3 with SSL & WAL logical check.' },
+    sqlite: { port: 0, user: '', schema: 'main', dbPlaceholder: './state.db', hint: 'Point directly to any local SQLite .db / .sqlite / .sqlite3 file — zero external drivers required.' },
+    mssql: { port: 1433, user: 'sa', schema: 'dbo', dbPlaceholder: 'SalesDB', hint: 'Supports SQL Server & Azure SQL (requires pymssql for live connections, or use Offline T-SQL DDL Import).' },
+    oracle: { port: 1521, user: 'system', schema: '', dbPlaceholder: 'FREE', hint: 'Enter Oracle Service Name in Database (requires oracledb for live connections, or use Offline Oracle DDL Import).' },
+  }
+  const ed = engineDefaults[srcEngine] || engineDefaults.mysql
+  const isSqlite = srcEngine === 'sqlite'
+  const showSchema = srcEngine === 'postgresql' || srcEngine === 'mssql' || srcEngine === 'oracle'
+  const engineTitle = (engineOptions.find(([k]) => k === srcEngine)?.[1] || 'SQL').split(' (')[0]
+  const portVal = (src.engine === srcEngine && src.port != null) ? src.port : ed.port
+  const schemaVal = (src.engine === srcEngine && src.schema_name) ? src.schema_name : ed.schema
 
   const authOptions = [
     ['oauth_manual', 'Manual OAuth fields (Client ID, Secret & Refresh Token)'],
@@ -199,9 +223,9 @@ function connections() {
 
   const srcStatusHtml = srcTest
     ? (srcTest.ok
-        ? `<div class="snapshot"><b>Connected · MySQL ${esc(srcTest.version || '')}</b><span>Database: ${esc(srcTest.database || src.database || '—')} · Read-only: ${srcTest.read_only ? 'ON' : 'OFF'}</span><small>CDC binlog ready: ${srcTest.cdc_ready ? 'YES' : 'NO'}${srcTest.cdc_errors?.length ? ' · ' + esc(srcTest.cdc_errors.join('; ')) : ''}</small></div>`
-        : `<div class="banner-err"><b>MySQL test failed:</b> ${esc(srcTest.error || 'Unknown error')}</div>`)
-    : `<div class="snapshot"><b>Configured source · MySQL</b><span>${esc(src.dsn || 'Not configured')}</span><small>TLS: ${src.tls ? 'ON' : 'OFF'} · Password: ${src.has_password ? 'saved (leave blank to keep)' : 'not set'}</small></div>`
+        ? `<div class="snapshot"><b>Connected · ${esc(srcTest.flavor || engineTitle)} ${esc(srcTest.version || '')}</b><span>Database: ${esc(srcTest.database || src.database || '—')} · Tables: ${srcTest.tables ?? '—'} · Read-only: ${srcTest.read_only ? 'ON' : 'OFF'}</span><small>CDC ready: ${srcTest.cdc_ready ? 'YES' : 'NO'}${srcTest.cdc_errors?.length ? ' · ' + esc(srcTest.cdc_errors.join('; ')) : ''}</small></div>`
+        : `<div class="banner-err"><b>Source connection failed:</b> ${esc(srcTest.error || 'Unknown error')}</div>`)
+    : `<div class="snapshot"><b>Configured source · ${esc(src.engine_label || engineTitle)}</b><span>${esc(src.dsn || 'Not configured')}</span><small>TLS: ${src.tls ? 'ON' : 'OFF'} · Password: ${src.has_password ? 'saved (leave blank to keep)' : 'not set'}</small></div>`
 
   const tgtStatusHtml = tgtTest
     ? (tgtTest.ok
@@ -209,28 +233,44 @@ function connections() {
         : `<div class="banner-err"><b>Spanner test failed:</b> ${esc(tgtTest.error || 'Unknown error')}</div>`)
     : `<div class="snapshot"><b>Configured target · Cloud Spanner</b><span>${esc(tgt.path || 'Not configured')}</span><small>Auth mode: ${esc(tgt.auth_mode || authMode)}${tgt.service_account_email ? ' · ' + esc(tgt.service_account_email) : ''}</small></div>`
 
-  return `<div class="flex"><h2>Overview & connections</h2><small>Runtime connection store · secrets are stored server-side and never returned</small></div>
+  return `<div class="flex"><h2>Overview & connections</h2><small>Universal SQL source store · MySQL · MariaDB · PostgreSQL · SQLite · SQL Server · Oracle</small></div>
 <div class="pair systems">
   <section class="stack">
-    <div class="flex"><h2>${mysql} Source: MySQL Workbench</h2>${srcBadge}</div>
+    <div class="flex"><h2>${mysql} Source SQL Database</h2>${srcBadge}</div>
     <form id="srcForm" autocomplete="off">
-      <div class="split">
-        <label>Hostname / IP<input type="text" name="host" value="${esc(src.host || '')}" placeholder="127.0.0.1" required></label>
-        <label>Port<input type="number" name="port" value="${esc(src.port ?? 3306)}" min="1" max="65535" required></label>
+      <label>SQL Engine
+        <select name="engine" id="srcEngine">
+          ${engineOptions.map(([val, lbl]) => `<option value="${val}" ${srcEngine === val ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
+        </select>
+      </label>
+      <div class="flex aligned">
+        <label>Quick Paste Connection URL (optional)<input type="text" id="srcUriInput" placeholder="postgresql://user:pass@host:5432/db?sslmode=require or mysql://... or sqlite:///app.db"></label>
+        ${btn('parseUri', 'Auto-Fill', 'link', 'outline')}
       </div>
-      <div class="pair">
-        <label>Username<input type="text" name="user" value="${esc(src.user || '')}" placeholder="root" required></label>
-        <label>Password<input type="password" name="password" value="" placeholder="${src.has_password ? '•••••• (saved — leave blank to keep)' : 'Enter MySQL password'}"></label>
+      <div ${isSqlite ? 'hidden' : ''}>
+        <div class="split">
+          <label>Hostname / IP<input type="text" name="host" value="${esc(src.host && src.host !== 'local' ? src.host : '')}" placeholder="127.0.0.1" ${isSqlite ? '' : 'required'}></label>
+          <label>Port<input type="number" name="port" value="${esc(portVal)}" min="0" max="65535" ${isSqlite ? '' : 'required'}></label>
+        </div>
+        <div class="pair">
+          <label>Username<input type="text" name="user" value="${esc(src.engine === srcEngine ? (src.user || '') : ed.user)}" placeholder="${esc(ed.user)}" ${isSqlite ? '' : 'required'}></label>
+          <label>Password<input type="password" name="password" value="" placeholder="${src.has_password ? '•••••• (saved — leave blank to keep)' : 'Enter password'}"></label>
+        </div>
       </div>
       <div class="flex aligned">
-        <label>Database / Schema<input type="text" name="database" value="${esc(src.database || '')}" placeholder="b2b_software_migration" required></label>
-        ${btn('loadDB', 'Load DBs', 'db', 'outline')}
+        <label>${isSqlite ? 'SQLite Database File Path' : 'Database / Service Name'}<input type="text" name="database" value="${esc(src.database || '')}" placeholder="${esc(ed.dbPlaceholder)}" required></label>
+        ${isSqlite ? '' : btn('loadDB', 'Load DBs', 'db', 'outline')}
       </div>
-      <label class="check"><input name="ssl_enabled" type="checkbox" ${src.ssl_enabled ? 'checked' : ''}>Enable SSL / TLS (for shared or cloud MySQL)</label>
-      <label>Optional SSL CA path<input type="text" name="ssl_ca" value="${esc(src.ssl_ca || '')}" placeholder="Optional path to CA certificate"></label>
-      <p class="sub">In MySQL Workbench, right-click your connection tile → <b>Edit Connection</b> for Hostname, Port, Username, and SSL settings.</p>
+      <div ${showSchema ? '' : 'hidden'}>
+        <label>Schema Name<input type="text" name="schema_name" value="${esc(schemaVal)}" placeholder="${esc(ed.schema || 'public')}"></label>
+      </div>
+      <div ${isSqlite ? 'hidden' : ''}>
+        <label class="check"><input name="ssl_enabled" type="checkbox" ${src.ssl_enabled ? 'checked' : ''}>Enable SSL / TLS (required for Neon, Supabase, Azure, RDS, Cloud SQL)</label>
+        <label>Optional SSL CA path<input type="text" name="ssl_ca" value="${esc(src.ssl_ca || '')}" placeholder="Optional path to CA certificate"></label>
+      </div>
+      <p class="sub">${esc(ed.hint)}</p>
       <div class="actions">
-        ${btn('testSrc', 'Test MySQL Connection', '', 'outline')}
+        ${btn('testSrc', 'Test Connection', '', 'outline')}
         ${btn('saveSrc', 'Save Source', '', 'primary')}
       </div>
     </form>
@@ -390,8 +430,8 @@ function schema() {
     <div class="stack intro">
       <h2>Schema discovery & compatibility assessment</h2>
       <div class="actions">
-        ${btn('discover', 'Discover from MySQL', 'db', 'primary')}
-        ${btn('import', 'Import DDL Offline', 'code', 'outline')}
+        ${btn('discover', 'Discover from Source DB', 'db', 'primary')}
+        ${btn('import', 'Import SQL DDL Offline', 'code', 'outline')}
         ${btn('review', 'Approve Pending Findings', 'check', 'outline')}
       </div>
       <div class="flex">

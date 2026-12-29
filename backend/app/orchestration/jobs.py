@@ -207,7 +207,11 @@ def _dispatch(
         ddl_text = params.get("ddl_text")
         agent = SchemaDiscoveryAgent()
         if ddl_text:
-            inv = agent.discover_from_ddl(ddl_text, database=mig_options["source_database"])
+            inv = agent.discover_from_ddl(
+                ddl_text,
+                database=mig_options["source_database"],
+                dialect=params.get("dialect") or "mysql",
+            )
         else:
             src = make_source(mig_options)
             try:

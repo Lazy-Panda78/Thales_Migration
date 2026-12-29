@@ -1,10 +1,10 @@
-# MySQL -> Cloud Spanner (GoogleSQL dialect) type mapping catalogue.
+# Universal SQL (MySQL / MariaDB / PostgreSQL / SQLite / SQL Server / Oracle) -> Cloud Spanner (GoogleSQL) type catalogue.
 # class: supported | convertible | warning | unsupported
 #   supported    -> direct, lossless mapping
-#   convertible  -> lossless with a deterministic conversion rule (documented below)
+#   convertible  -> lossless with a deterministic conversion rule
 #   warning      -> works, but limits / semantics differ; review required
 #   unsupported  -> no automatic mapping; manual redesign required
-version: 1
+version: 2
 
 # Spanner limits used by the rule engine
 limits:
@@ -15,54 +15,109 @@ limits:
   identifier_max_length: 128
 
 types:
+  # --- Integers (MySQL, Postgres, SQLite, MSSQL, Oracle) ---
   tinyint:    {target: INT64, class: supported}
   smallint:   {target: INT64, class: supported}
+  int2:       {target: INT64, class: supported}
   mediumint:  {target: INT64, class: supported}
   int:        {target: INT64, class: supported}
+  int4:       {target: INT64, class: supported}
   integer:    {target: INT64, class: supported}
+  int8:       {target: INT64, class: supported}
+  smallserial: {target: INT64, class: convertible, note: "PostgreSQL SMALLSERIAL mapped to INT64 (use UUID/bit-reversed sequence for hotspotting)."}
+  serial:      {target: INT64, class: convertible, note: "PostgreSQL SERIAL mapped to INT64."}
+  bigserial:   {target: INT64, class: convertible, note: "PostgreSQL BIGSERIAL mapped to INT64."}
   bigint:
     target: INT64
     class: supported
     unsigned_class: warning
     unsigned_note: "BIGINT UNSIGNED values above 9223372036854775807 do not fit INT64; such rows are rejected during bulk load."
 
+  # --- Exact & Floating-Point Numbers ---
   decimal:    {target: NUMERIC, class: supported, note: "Spanner NUMERIC: 29 integer digits, 9 fractional digits."}
   numeric:    {target: NUMERIC, class: supported}
   dec:        {target: NUMERIC, class: supported}
   fixed:      {target: NUMERIC, class: supported}
+  number:     {target: NUMERIC, class: supported, note: "Oracle NUMBER mapped to NUMERIC (precision/scale validated against 29,9)."}
+  money:      {target: NUMERIC, class: convertible, note: "MONEY / SMALLMONEY mapped to exact NUMERIC."}
+  smallmoney: {target: NUMERIC, class: convertible}
   float:      {target: FLOAT64, class: convertible, note: "Single-precision FLOAT widened to FLOAT64."}
+  float4:     {target: FLOAT64, class: convertible, note: "PostgreSQL REAL/FLOAT4 widened to FLOAT64."}
+  float8:     {target: FLOAT64, class: supported}
   double:     {target: FLOAT64, class: supported}
   real:       {target: FLOAT64, class: supported}
   "double precision": {target: FLOAT64, class: supported}
+  binary_float:  {target: FLOAT64, class: convertible}
+  binary_double: {target: FLOAT64, class: supported}
 
-  char:       {target: STRING, sized: true, class: supported}
-  varchar:    {target: STRING, sized: true, class: supported}
-  tinytext:   {target: STRING, length: 255, class: supported}
-  text:       {target: STRING, length: 65535, class: supported}
-  mediumtext: {target: STRING, length: MAX, class: warning, note: "MEDIUMTEXT can exceed the Spanner cell limit (2,621,440 chars)."}
-  longtext:   {target: STRING, length: MAX, class: warning, note: "LONGTEXT can exceed the Spanner cell limit (2,621,440 chars)."}
+  # --- Character & Text ---
+  char:                {target: STRING, sized: true, class: supported}
+  character:           {target: STRING, sized: true, class: supported}
+  nchar:               {target: STRING, sized: true, class: supported}
+  bpchar:              {target: STRING, sized: true, class: supported}
+  varchar:             {target: STRING, sized: true, class: supported}
+  "character varying": {target: STRING, sized: true, class: supported}
+  nvarchar:            {target: STRING, sized: true, class: supported}
+  varchar2:            {target: STRING, sized: true, class: supported}
+  nvarchar2:           {target: STRING, sized: true, class: supported}
+  tinytext:            {target: STRING, length: 255, class: supported}
+  text:                {target: STRING, length: 65535, class: supported}
+  ntext:               {target: STRING, length: MAX, class: supported}
+  citext:              {target: STRING, length: MAX, class: warning, note: "PostgreSQL CITEXT is case-insensitive; Spanner STRING is case-sensitive."}
+  clob:                {target: STRING, length: MAX, class: warning, note: "Oracle CLOB can exceed the Spanner 2,621,440-char cell limit."}
+  nclob:               {target: STRING, length: MAX, class: warning, note: "Oracle NCLOB can exceed the Spanner 2,621,440-char cell limit."}
+  mediumtext:          {target: STRING, length: MAX, class: warning, note: "MEDIUMTEXT can exceed the Spanner cell limit (2,621,440 chars)."}
+  longtext:            {target: STRING, length: MAX, class: warning, note: "LONGTEXT can exceed the Spanner cell limit (2,621,440 chars)."}
+  uuid:                {target: STRING, length: 36, class: convertible, note: "UUID stored as canonical 36-character STRING(36)."}
+  uniqueidentifier:    {target: STRING, length: 36, class: convertible, note: "SQL Server UNIQUEIDENTIFIER stored as canonical STRING(36)."}
+  xml:                 {target: STRING, length: MAX, class: convertible, note: "XML stored as STRING(MAX)."}
+  inet:                {target: STRING, length: 64, class: convertible, note: "PostgreSQL INET stored as canonical STRING(64)."}
+  cidr:                {target: STRING, length: 64, class: convertible, note: "PostgreSQL CIDR stored as canonical STRING(64)."}
+  macaddr:             {target: STRING, length: 32, class: convertible, note: "PostgreSQL MACADDR stored as STRING(32)."}
+  macaddr8:            {target: STRING, length: 32, class: convertible}
+  interval:            {target: STRING, length: 64, class: convertible, note: "SQL INTERVAL stored as ISO-8601 / canonical STRING(64)."}
 
+  # --- Binary / Blobs ---
   binary:     {target: BYTES, sized: true, class: supported}
   varbinary:  {target: BYTES, sized: true, class: supported}
+  raw:        {target: BYTES, sized: true, class: supported}
+  bytea:      {target: BYTES, length: MAX, class: supported, note: "PostgreSQL BYTEA mapped to BYTES(MAX)."}
+  image:      {target: BYTES, length: MAX, class: warning, note: "SQL Server IMAGE mapped to BYTES(MAX)."}
   tinyblob:   {target: BYTES, length: 255, class: supported}
   blob:       {target: BYTES, length: 65535, class: supported}
   mediumblob: {target: BYTES, length: MAX, class: warning, note: "MEDIUMBLOB can exceed the Spanner 10 MiB cell limit."}
   longblob:   {target: BYTES, length: MAX, class: warning, note: "LONGBLOB can exceed the Spanner 10 MiB cell limit."}
 
-  date:       {target: DATE, class: supported, note: "Zero dates (0000-00-00) are converted to NULL."}
-  datetime:   {target: TIMESTAMP, class: convertible, note: "DATETIME has no time zone; values are interpreted as UTC."}
-  timestamp:  {target: TIMESTAMP, class: supported, note: "Read with session time_zone=+00:00 (UTC)."}
-  time:       {target: STRING, length: 20, class: convertible, note: "TIME stored as canonical string [-]HHH:MM:SS[.ffffff]."}
-  year:       {target: INT64, class: convertible}
+  # --- Date & Time ---
+  date:                        {target: DATE, class: supported, note: "Zero dates (0000-00-00) are converted to NULL."}
+  datetime:                    {target: TIMESTAMP, class: convertible, note: "DATETIME has no time zone; values are interpreted as UTC."}
+  datetime2:                   {target: TIMESTAMP, class: convertible, note: "SQL Server DATETIME2 interpreted as UTC TIMESTAMP."}
+  smalldatetime:               {target: TIMESTAMP, class: convertible, note: "SQL Server SMALLDATETIME interpreted as UTC TIMESTAMP."}
+  datetimeoffset:              {target: TIMESTAMP, class: supported, note: "SQL Server DATETIMEOFFSET mapped to UTC TIMESTAMP."}
+  timestamp:                   {target: TIMESTAMP, class: supported, note: "Read with session time_zone=+00:00 (UTC)."}
+  timestamptz:                 {target: TIMESTAMP, class: supported, note: "PostgreSQL TIMESTAMPTZ mapped directly to Spanner TIMESTAMP."}
+  "timestamp with time zone":    {target: TIMESTAMP, class: supported}
+  "timestamp without time zone": {target: TIMESTAMP, class: convertible, note: "TIMESTAMP WITHOUT TIME ZONE interpreted as UTC."}
+  time:                        {target: STRING, length: 20, class: convertible, note: "TIME stored as canonical string [-]HHH:MM:SS[.ffffff]."}
+  timetz:                      {target: STRING, length: 32, class: convertible, note: "TIMETZ stored as canonical STRING(32)."}
+  "time with time zone":       {target: STRING, length: 32, class: convertible}
+  "time without time zone":    {target: STRING, length: 20, class: convertible}
+  year:                        {target: INT64, class: convertible}
 
-  json:       {target: JSON, class: supported}
-  enum:       {target: STRING, class: convertible, note: "ENUM stored as STRING with a CHECK constraint on allowed values."}
-  set:        {target: STRING, length: MAX, class: convertible, note: "SET stored as comma-separated STRING."}
-  bit:        {target: BYTES, class: convertible, note: "BIT(1) -> BOOL, BIT(n>1) -> BYTES."}
-  bool:       {target: BOOL, class: supported}
-  boolean:    {target: BOOL, class: supported}
+  # --- Structured, Enum, Boolean ---
+  json:          {target: JSON, class: supported}
+  jsonb:         {target: JSON, class: supported, note: "PostgreSQL JSONB mapped natively to Spanner JSON."}
+  array:         {target: JSON, class: convertible, note: "SQL ARRAY serialized as JSON for cross-dialect portability."}
+  "user-defined": {target: STRING, length: MAX, class: convertible, note: "User-defined / ENUM type mapped to STRING(MAX)."}
+  enum:          {target: STRING, class: convertible, note: "ENUM stored as STRING with a CHECK constraint on allowed values."}
+  set:           {target: STRING, length: MAX, class: convertible, note: "SET stored as comma-separated STRING."}
+  bit:           {target: BYTES, class: convertible, note: "BIT(1) -> BOOL, BIT(n>1) -> BYTES."}
+  bool:          {target: BOOL, class: supported}
+  boolean:       {target: BOOL, class: supported}
 
+  # --- Spatial (unsupported natively in Spanner) ---
   geometry:           {target: null, class: unsupported}
+  geography:          {target: null, class: unsupported}
   point:              {target: null, class: unsupported}
   linestring:         {target: null, class: unsupported}
   polygon:            {target: null, class: unsupported}

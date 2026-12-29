@@ -24,6 +24,7 @@ from app.services.connection_store import (
     get_effective_target_config,
     get_safe_source_info,
     get_safe_target_info,
+    parse_connection_uri,
     reset_configs,
     save_source_config,
     save_target_config,
@@ -43,13 +44,20 @@ _SPANNER_SCOPES = (
 
 
 class SourceConnectionPayload(BaseModel):
+    engine: str | None = None  # mysql | mariadb | postgresql | sqlite | mssql | oracle
     host: str | None = None
-    port: int | None = Field(default=None, ge=1, le=65535)
+    port: int | None = Field(default=None, ge=0, le=65535)
     user: str | None = None
     password: str | None = None
     database: str | None = None
+    schema_name: str | None = None
     ssl_enabled: bool | None = None
     ssl_ca: str | None = None
+    connection_uri: str | None = None
+
+
+class ParseUriPayload(BaseModel):
+    uri: str
 
 
 class TargetConnectionPayload(BaseModel):
@@ -116,12 +124,28 @@ def reset_connections(
     return {"reset": True, "source": get_safe_source_info(session=db), "target": get_safe_target_info(session=db)}
 
 
+@router.post("/source/parse-uri", dependencies=[Depends(require_api_key)])
+def parse_source_uri(body: ParseUriPayload) -> dict[str, Any]:
+    try:
+        parsed = parse_connection_uri(body.uri)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "config": parsed}
+
+
 @router.post("/source/databases", dependencies=[Depends(require_api_key)])
 def list_source_databases(body: SourceConnectionPayload | None = None) -> dict[str, Any]:
     opts = body.model_dump(exclude_none=True) if body else {}
-    # Allow connecting without a pre-selected database to enumerate schemas
-    opts["database"] = ""
-    src = make_source(opts)
+    engine = (opts.get("engine") or "mysql").lower()
+    # Allow connecting without a pre-selected database for MySQL/MariaDB; Postgres needs default 'postgres'
+    if engine in ("mysql", "mariadb"):
+        opts["database"] = ""
+    elif engine == "postgresql" and not opts.get("database"):
+        opts["database"] = "postgres"
+    try:
+        src = make_source(opts)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "databases": []}
     try:
         if hasattr(src, "list_databases"):
             dbs = src.list_databases()
@@ -137,15 +161,29 @@ def list_source_databases(body: SourceConnectionPayload | None = None) -> dict[s
 @router.post("/source/test", dependencies=[Depends(require_api_key)])
 def test_source(body: SourceConnectionPayload | None = None) -> dict[str, Any]:
     opts = body.model_dump(exclude_none=True) if body else {}
-    src = make_source(opts)
+    try:
+        src = make_source(opts)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     try:
         res = src.ping()
+        engine = getattr(src, "engine", "mysql")
+        res.setdefault("engine", engine)
         try:
             res["binlog_position"] = src.binlog_position()
             res["read_only"] = src.is_read_only()
-            cdc_check = check_mysql_cdc_readiness(src)
-            res["cdc_ready"] = cdc_check["ready"]
-            res["cdc_errors"] = cdc_check["errors"]
+            if engine in ("mysql", "mariadb"):
+                cdc_check = check_mysql_cdc_readiness(src)
+                res["cdc_ready"] = cdc_check["ready"]
+                res["cdc_errors"] = cdc_check["errors"]
+            elif engine == "postgresql":
+                pg_vars = src.server_variables(("wal_level", "max_replication_slots", "max_wal_senders"))
+                wal_ok = str(pg_vars.get("wal_level", "")).lower() == "logical"
+                res["cdc_ready"] = wal_ok
+                res["cdc_errors"] = [] if wal_ok else [f"wal_level={pg_vars.get('wal_level', 'unknown')} (needs 'logical' for logical CDC)"]
+            else:
+                res["cdc_ready"] = False
+                res["cdc_errors"] = []
         except Exception:  # noqa: BLE001
             pass
         return res

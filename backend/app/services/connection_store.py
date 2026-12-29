@@ -10,6 +10,7 @@ Secrets (`password`, `credentials_json`) are never returned by public getter hel
 from __future__ import annotations
 
 import json
+import urllib.parse
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -17,6 +18,95 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import session_scope
 from app.models import ConnectionConfig, utcnow
+
+SUPPORTED_SOURCE_ENGINES: dict[str, dict[str, Any]] = {
+    "mysql": {"label": "MySQL 8.0", "default_port": 3306, "default_user": "root", "default_schema": ""},
+    "mariadb": {"label": "MariaDB", "default_port": 3306, "default_user": "root", "default_schema": ""},
+    "postgresql": {"label": "PostgreSQL", "default_port": 5432, "default_user": "postgres", "default_schema": "public"},
+    "sqlite": {"label": "SQLite", "default_port": 0, "default_user": "", "default_schema": "main"},
+    "mssql": {"label": "SQL Server (MSSQL)", "default_port": 1433, "default_user": "sa", "default_schema": "dbo"},
+    "oracle": {"label": "Oracle Database", "default_port": 1521, "default_user": "system", "default_schema": ""},
+}
+
+_ENGINE_ALIASES: dict[str, str] = {
+    "mysql": "mysql",
+    "mysql+pymysql": "mysql",
+    "mariadb": "mariadb",
+    "tidb": "mysql",
+    "postgres": "postgresql",
+    "postgresql": "postgresql",
+    "postgresql+psycopg": "postgresql",
+    "postgresql+psycopg2": "postgresql",
+    "cockroachdb": "postgresql",
+    "sqlite": "sqlite",
+    "sqlite3": "sqlite",
+    "mssql": "mssql",
+    "mssql+pymssql": "mssql",
+    "mssql+pyodbc": "mssql",
+    "sqlserver": "mssql",
+    "tsql": "mssql",
+    "oracle": "oracle",
+    "oracle+oracledb": "oracle",
+}
+
+
+def normalize_source_engine(raw: str | None) -> str:
+    key = (raw or "mysql").strip().lower()
+    return _ENGINE_ALIASES.get(key, "mysql")
+
+
+def parse_connection_uri(uri: str) -> dict[str, Any]:
+    """Parse any SQL connection URI (mysql://, postgresql://, sqlite:///, mssql://, oracle://)."""
+    text = (uri or "").strip()
+    if not text:
+        raise ValueError("Connection URI cannot be empty.")
+    if "://" not in text:
+        raise ValueError("Connection URI must include a scheme, e.g. postgresql://user:pass@host:5432/db or sqlite:///path.db")
+
+    scheme_raw, rest = text.split("://", 1)
+    scheme_key = scheme_raw.strip().lower()
+    if scheme_key not in _ENGINE_ALIASES:
+        raise ValueError(
+            f"Unsupported SQL scheme '{scheme_raw}'. Supported: mysql, mariadb, postgresql, postgres, sqlite, mssql, oracle."
+        )
+    engine = _ENGINE_ALIASES[scheme_key]
+
+    if engine == "sqlite":
+        path_part = rest.split("?", 1)[0]
+        if path_part.startswith("/") and len(path_part) > 2 and path_part[2] == ":":
+            path_part = path_part[1:]  # /C:/foo.db -> C:/foo.db on Windows
+        path_part = urllib.parse.unquote(path_part)
+        return {
+            "engine": "sqlite",
+            "host": "local",
+            "port": 0,
+            "user": "",
+            "password": "",
+            "database": path_part,
+            "schema_name": "main",
+            "ssl_enabled": False,
+        }
+
+    parsed = urllib.parse.urlsplit(f"{engine}://{rest}")
+    meta = SUPPORTED_SOURCE_ENGINES[engine]
+    qs = urllib.parse.parse_qs(parsed.query)
+    sslmode = (qs.get("sslmode") or qs.get("ssl") or qs.get("ssl-mode") or [""])[0].lower()
+    ssl_enabled = sslmode in ("require", "verify-ca", "verify-full", "true", "1", "required", "yes")
+    schema_name = (qs.get("schema") or qs.get("currentSchema") or [meta["default_schema"]])[0]
+    db_name = urllib.parse.unquote((parsed.path or "").lstrip("/"))
+
+    out: dict[str, Any] = {
+        "engine": engine,
+        "host": parsed.hostname or "127.0.0.1",
+        "port": int(parsed.port or meta["default_port"]),
+        "user": urllib.parse.unquote(parsed.username or meta["default_user"]),
+        "database": db_name,
+        "schema_name": schema_name or meta["default_schema"],
+        "ssl_enabled": ssl_enabled,
+    }
+    if parsed.password is not None:
+        out["password"] = urllib.parse.unquote(parsed.password)
+    return out
 
 
 def _load_slot(slot: str, session: Session | None = None) -> dict[str, Any] | None:
@@ -35,17 +125,22 @@ def get_effective_source_config(
     overrides: dict[str, Any] | None = None,
     session: Session | None = None,
 ) -> dict[str, Any]:
-    """Return full internal MySQL connection parameters (includes secret password for connector use only)."""
+    """Return full internal SQL source connection parameters (includes secret password for connector use only)."""
     s = get_settings()
     saved = _load_slot("source", session=session)
-    ov = overrides or {}
+    ov = dict(overrides or {})
+    if ov.get("connection_uri"):
+        parsed = parse_connection_uri(str(ov["connection_uri"]))
+        ov = {**parsed, **{k: v for k, v in ov.items() if k != "connection_uri" and v is not None}}
 
     base: dict[str, Any] = {
+        "engine": "mysql",
         "host": s.mysql_host,
         "port": s.mysql_port,
         "user": s.mysql_user,
         "password": s.mysql_password.get_secret_value(),
         "database": s.mysql_database,
+        "schema_name": "",
         "ssl_ca": s.mysql_ssl_ca,
         "ssl_enabled": bool(s.mysql_ssl_ca),
         "connect_timeout": s.mysql_connect_timeout,
@@ -53,29 +148,40 @@ def get_effective_source_config(
         "origin": "env",
     }
     if saved:
-        for k in ("host", "port", "user", "password", "database", "ssl_ca", "ssl_enabled"):
+        for k in ("engine", "host", "port", "user", "password", "database", "schema_name", "ssl_ca", "ssl_enabled"):
             if saved.get(k) is not None:
                 base[k] = saved[k]
         base["origin"] = "ui_saved"
 
+    if ov.get("engine"):
+        base["engine"] = normalize_source_engine(ov["engine"])
+    else:
+        base["engine"] = normalize_source_engine(base.get("engine"))
+
     # Explicit overrides (supports both direct keys and migration_options keys)
-    if ov.get("host"):
+    if ov.get("host") is not None and ov["host"] != "":
         base["host"] = ov["host"]
     if ov.get("port") is not None:
         base["port"] = int(ov["port"])
-    if ov.get("user"):
+    if ov.get("user") is not None and ov["user"] != "":
         base["user"] = ov["user"]
     if ov.get("password") is not None and ov.get("password") != "":
         base["password"] = ov["password"]
     db_name = ov.get("database") or ov.get("source_database")
-    if db_name:
+    if db_name is not None and db_name != "":
         base["database"] = db_name
+    elif "database" in ov and ov["database"] == "":
+        base["database"] = ""
+    if "schema_name" in ov and ov["schema_name"] is not None:
+        base["schema_name"] = str(ov["schema_name"]).strip()
     if "ssl_ca" in ov and ov["ssl_ca"] is not None:
         base["ssl_ca"] = ov["ssl_ca"] or None
     if "ssl_enabled" in ov and ov["ssl_enabled"] is not None:
         base["ssl_enabled"] = bool(ov["ssl_enabled"])
 
-    base["port"] = int(base["port"])
+    if not base.get("schema_name"):
+        base["schema_name"] = SUPPORTED_SOURCE_ENGINES[base["engine"]]["default_schema"]
+    base["port"] = int(base["port"]) if base.get("port") is not None else SUPPORTED_SOURCE_ENGINES[base["engine"]]["default_port"]
     return base
 
 
@@ -195,11 +301,29 @@ def parse_service_account_json(raw: str | dict[str, Any]) -> dict[str, Any]:
 def save_source_config(session: Session, payload: dict[str, Any], actor: str) -> dict[str, Any]:
     existing = _load_slot("source", session=session) or {}
     cfg = get_effective_source_config(session=session)
+    if payload.get("connection_uri"):
+        parsed = parse_connection_uri(str(payload["connection_uri"]))
+        payload = {**parsed, **{k: v for k, v in payload.items() if k != "connection_uri" and v is not None}}
+
+    engine = normalize_source_engine(payload.get("engine") or cfg.get("engine"))
+    meta = SUPPORTED_SOURCE_ENGINES[engine]
+    default_port = meta["default_port"]
+    port_val = int(payload["port"]) if payload.get("port") is not None else (
+        default_port if engine != cfg.get("engine") else int(cfg["port"])
+    )
+    schema_val = (
+        str(payload["schema_name"]).strip()
+        if payload.get("schema_name") is not None
+        else (meta["default_schema"] if engine != cfg.get("engine") else str(cfg.get("schema_name") or meta["default_schema"]))
+    )
+
     merged = {
-        "host": (payload.get("host") or cfg["host"]).strip(),
-        "port": int(payload["port"]) if payload.get("port") is not None else int(cfg["port"]),
-        "user": (payload.get("user") or cfg["user"]).strip(),
-        "database": (payload.get("database") or cfg["database"]).strip(),
+        "engine": engine,
+        "host": (payload.get("host") if payload.get("host") is not None else cfg["host"]).strip() if engine != "sqlite" else "local",
+        "port": port_val,
+        "user": (payload.get("user") if payload.get("user") is not None else cfg["user"]).strip() if engine != "sqlite" else "",
+        "database": (payload.get("database") if payload.get("database") is not None else cfg["database"]).strip(),
+        "schema_name": schema_val,
         "ssl_ca": (payload.get("ssl_ca") or "").strip() or None if "ssl_ca" in payload else cfg.get("ssl_ca"),
         "ssl_enabled": bool(payload["ssl_enabled"]) if payload.get("ssl_enabled") is not None else bool(cfg.get("ssl_enabled")),
     }
@@ -291,18 +415,30 @@ def reset_configs(session: Session) -> None:
 
 def get_safe_source_info(session: Session | None = None) -> dict[str, Any]:
     c = get_effective_source_config(session=session)
+    engine = normalize_source_engine(c.get("engine"))
+    meta = SUPPORTED_SOURCE_ENGINES[engine]
+    if engine == "sqlite":
+        dsn = f"sqlite:///{c['database']}"
+    else:
+        dsn = f"{engine}://{c['user']}@{c['host']}:{c['port']}/{c['database']}"
     return {
-        "engine": "mysql",
+        "engine": engine,
+        "engine_label": meta["label"],
         "origin": c["origin"],
-        "dsn": f"mysql://{c['user']}@{c['host']}:{c['port']}/{c['database']}",
+        "dsn": dsn,
         "host": c["host"],
         "port": c["port"],
         "user": c["user"],
         "database": c["database"],
+        "schema_name": c.get("schema_name") or meta["default_schema"],
         "has_password": bool(c.get("password")),
         "ssl_ca": c.get("ssl_ca"),
         "ssl_enabled": bool(c.get("ssl_enabled") or c.get("ssl_ca")),
         "tls": bool(c.get("ssl_enabled") or c.get("ssl_ca")),
+        "supported_engines": [
+            {"id": k, "label": v["label"], "default_port": v["default_port"], "default_schema": v["default_schema"]}
+            for k, v in SUPPORTED_SOURCE_ENGINES.items()
+        ],
     }
 
 

@@ -73,6 +73,8 @@ def _to_numeric(v: Any) -> Decimal:
 
 
 def _to_string(v: Any) -> str:
+    if isinstance(v, memoryview):
+        v = v.tobytes()
     if isinstance(v, (bytes, bytearray)):
         try:
             return bytes(v).decode("utf-8")
@@ -110,6 +112,8 @@ def _to_date(v: Any) -> date | None:
 
 
 def _to_bytes(v: Any) -> bytes:
+    if isinstance(v, memoryview):
+        v = v.tobytes()
     if isinstance(v, str):
         v = v.encode("utf-8")
     # google-cloud-spanner expects BYTES values base64-encoded
@@ -117,6 +121,8 @@ def _to_bytes(v: Any) -> bytes:
 
 
 def _to_json(v: Any) -> str:
+    if isinstance(v, memoryview):
+        v = v.tobytes()
     if isinstance(v, (bytes, bytearray)):
         v = bytes(v).decode("utf-8")
     if isinstance(v, str):
@@ -125,12 +131,22 @@ def _to_json(v: Any) -> str:
         except ValueError as exc:
             raise ConversionError("invalid JSON") from exc
         return v
-    return json.dumps(v)
+    return json.dumps(v, default=str)
 
 
 def _to_bool(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, memoryview):
+        v = v.tobytes()
     if isinstance(v, (bytes, bytearray)):
         return any(bytes(v))
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low in ("true", "t", "yes", "y", "1"):
+            return True
+        if low in ("false", "f", "no", "n", "0", ""):
+            return False
     return bool(int(v))
 
 

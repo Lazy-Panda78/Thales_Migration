@@ -114,7 +114,7 @@ def map_column(col: Column, options: dict[str, Any] | None = None) -> MappedType
             ln = entry.get("length")
             ddl = f"BYTES({ln})" if ln not in (None, "MAX") else "BYTES(MAX)"
 
-    if dt == "datetime":
+    if dt in ("datetime", "datetime2", "smalldatetime", "timestamp without time zone"):
         rules.append("DATETIME_TIMEZONE")
     elif cls == "convertible" and not rules:
         rules.append("TYPE_CONVERTIBLE")

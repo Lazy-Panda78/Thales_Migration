@@ -16,6 +16,8 @@ from app.connectors.base import ROW_COUNT_KEY, AggSpec
 
 
 class MySQLSource:
+    engine = "mysql"
+
     def __init__(
         self, host: str, port: int, user: str, password: str, database: str,
         ssl_ca: str | None = None, ssl_enabled: bool = False, connect_timeout: int = 10, read_timeout: int = 600,
