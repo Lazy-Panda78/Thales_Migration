@@ -132,7 +132,15 @@ def build_table_specs(
 
     table_mappings = (ddl_artifact or {}).get("table_mappings") or {}
     if table_mappings:
-        for tname, mapping in table_mappings.items():
+        # Preserve topological parent-first FK order (JSONB in Postgres does not preserve dict key order)
+        ordered_names = list((ddl_artifact or {}).get("table_order") or [])
+        for k in table_mappings.keys():
+            if k not in ordered_names:
+                ordered_names.append(k)
+        for tname in ordered_names:
+            mapping = table_mappings.get(tname)
+            if not mapping:
+                continue
             if filter_set and tname.lower() not in filter_set:
                 continue
             cols_meta = [c for c in mapping.get("columns", []) if not c.get("is_generated")]

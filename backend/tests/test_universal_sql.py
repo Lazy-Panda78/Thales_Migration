@@ -215,6 +215,17 @@ def test_universal_polling_cdc_insert_update_delete(tmp_path: Path):
     assert _parse_log_pos("0/24D45D0") == 0x24D45D0
     assert _parse_log_pos("12345") == 12345
 
+    # Verify build_table_specs enforces topological table_order even when JSONB reorders table_mappings keys
+    from app.agents.cdc_agent import build_table_specs as _bts
+    ordered_specs = _bts({
+        "table_order": ["customers", "orders"],
+        "table_mappings": {
+            "orders": {"primary_key": ["order_id"], "columns": [{"name": "order_id", "conversion": "int", "nullable": False}]},
+            "customers": {"primary_key": ["customer_id"], "columns": [{"name": "customer_id", "conversion": "int", "nullable": False}]},
+        },
+    })
+    assert list(ordered_specs.keys()) == ["customers", "orders"]
+
     db_file = tmp_path / "cdc_demo.sqlite3"
     con = sqlite3.connect(str(db_file))
     con.executescript(
