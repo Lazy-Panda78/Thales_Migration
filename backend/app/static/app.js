@@ -1052,6 +1052,7 @@ async function setAction(a, el = null) {
       }
       case 'testDst': {
         const payload = readTargetForm()
+        appState.draftTarget = { ...(appState.draftTarget || {}), ...payload }
         appState.formsDirty = true
         toast('Testing Cloud Spanner connection…')
         appState.lastTgtTest = await api('/api/connections/target/test', { method: 'POST', body: payload })
@@ -1062,6 +1063,8 @@ async function setAction(a, el = null) {
       case 'saveDst': {
         const payload = readTargetForm()
         await api('/api/connections/target', { method: 'PUT', body: payload })
+        appState.draftTarget = null
+        appState.draftAuthMode = null
         appState.formsDirty = false
         await loadConnections()
         render(true)
@@ -1388,15 +1391,19 @@ document.addEventListener('change', async e => {
     appState.draftSource = cur
     if (cur.password) appState.draftSourcePassword = cur.password
     appState.formsDirty = true
-  } else if (el.closest('#dstForm')) {
-    appState.formsDirty = true
   } else if (el.id === 'authMode') {
     appState.draftAuthMode = el.value
+    appState.draftTarget = { ...(readTargetForm() || {}), auth_mode: el.value }
+    appState.formsDirty = true
     const m = el.value
-    $('#authOauthFields').hidden = m !== 'oauth_manual'
-    $('#authJsonFields').hidden = m !== 'service_account_json'
-    $('#authFileFields').hidden = m !== 'credentials_file'
-    $('#authEmulatorFields').hidden = m !== 'emulator'
+    const o = $('#authOauthFields'), j = $('#authJsonFields'), fi = $('#authFileFields'), em = $('#authEmulatorFields')
+    if (o) o.hidden = m !== 'oauth_manual'
+    if (j) j.hidden = m !== 'service_account_json'
+    if (fi) fi.hidden = m !== 'credentials_file'
+    if (em) em.hidden = m !== 'emulator'
+  } else if (el.closest('#dstForm')) {
+    appState.draftTarget = readTargetForm()
+    appState.formsDirty = true
   } else if (el.id === 'deferIndexesChk') {
     appState.deferIndexes = el.checked
   } else if (el.id === 'cdcFromCurrent') {
@@ -1440,6 +1447,7 @@ document.addEventListener('input', e => {
     }
   } else if (e.target.closest('#dstForm')) {
     appState.formsDirty = true
+    appState.draftTarget = readTargetForm()
   }
 })
 

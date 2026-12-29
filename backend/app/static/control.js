@@ -181,7 +181,8 @@ function connections() {
   const info = appState.connInfo || {}
   const baseSrc = info.source || {}
   const src = appState.draftSource ? { ...baseSrc, ...appState.draftSource } : baseSrc
-  const tgt = info.target || {}
+  const baseTgt = info.target || {}
+  const tgt = appState.draftTarget ? { ...baseTgt, ...appState.draftTarget } : baseTgt
   const store = info.state_store || {}
   const authMode = appState.draftAuthMode || tgt.auth_mode || 'oauth_manual'
   const srcEngine = appState.draftSourceEngine || src.engine || 'mysql'
@@ -295,8 +296,8 @@ function connections() {
       <div id="authOauthFields" ${authMode === 'oauth_manual' ? '' : 'hidden'}>
         <label>OAuth Client ID<input type="text" name="oauth_client_id" value="${esc(tgt.oauth_client_id || '')}" placeholder="xxxx.apps.googleusercontent.com"></label>
         <div class="pair">
-          <label>OAuth Client Secret<input type="password" name="oauth_client_secret" value="" placeholder="${tgt.has_oauth_secret ? '•••••• (saved — leave blank to keep)' : 'Enter OAuth client secret'}"></label>
-          <label>OAuth Refresh Token<input type="password" name="oauth_refresh_token" value="" placeholder="${tgt.has_oauth_refresh_token ? '•••••• (saved — leave blank to keep)' : 'Or click Sign in with Google'}"></label>
+          <label>OAuth Client Secret<input type="password" name="oauth_client_secret" value="${esc(appState.draftTarget?.oauth_client_secret || '')}" placeholder="${baseTgt.has_oauth_secret ? '•••••• (saved — leave blank to keep)' : 'Enter OAuth client secret'}"></label>
+          <label>OAuth Refresh Token<input type="password" name="oauth_refresh_token" value="${esc(appState.draftTarget?.oauth_refresh_token || '')}" placeholder="${baseTgt.has_oauth_refresh_token ? '•••••• (saved — leave blank to keep)' : 'Or click Sign in with Google'}"></label>
         </div>
         <div class="actions">${btn('signin', 'Sign in with Google (Auto-Fill Token)', 'link', 'outline')}</div>
       </div>
