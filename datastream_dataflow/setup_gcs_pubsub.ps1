@@ -24,13 +24,7 @@ gcloud --configuration=$GcloudConfig pubsub topics create $TopicName --project=$
 gcloud --configuration=$GcloudConfig pubsub subscriptions create $SubscriptionName `
   --project=$ProjectId --topic=$TopicName --ack-deadline=60
 
-Write-Host "`n=== 3. Granting GCS service agent permission to publish to Pub/Sub ===" -ForegroundColor Cyan
-$projectNumber = gcloud --configuration=$GcloudConfig projects describe $ProjectId --format="value(projectNumber)"
-$gcsSa = "service-$projectNumber@gs-project-accounts.iam.gserviceaccount.com"
-gcloud --configuration=$GcloudConfig pubsub topics add-iam-policy-binding $TopicName `
-  --project=$ProjectId --member="serviceAccount:$gcsSa" --role="roles/pubsub.publisher"
-
-Write-Host "`n=== 4. Creating GCS OBJECT_FINALIZE notification -> Pub/Sub ===" -ForegroundColor Cyan
+Write-Host "`n=== 3. Creating GCS OBJECT_FINALIZE notification -> Pub/Sub (auto-grants GCS publisher role) ===" -ForegroundColor Cyan
 gcloud --configuration=$GcloudConfig storage buckets notifications create "gs://$BucketName" `
   --topic=$TopicName --event-types=OBJECT_FINALIZE --object-prefix=$Prefix --project=$ProjectId
 
