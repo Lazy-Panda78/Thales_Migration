@@ -13,7 +13,7 @@ from app.api.deps import get_actor, get_migration_or_404, require_api_key, seria
 from app.connectors.factory import make_source
 from app.db import get_db
 from app.models import Job, Migration, utcnow
-from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job
+from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job, reclaim_stale_inline_jobs
 from app.services.cdc_monitor import get_cdc_status, record_heartbeat
 from app.services.events import audit
 
@@ -99,6 +99,7 @@ def start_cdc(
     if mig.state == "COMPLETED":
         raise HTTPException(status_code=409, detail="Cannot start CDC on a COMPLETED migration.")
 
+    reclaim_stale_inline_jobs(db)
     existing = db.scalar(
         select(Job).where(
             Job.migration_id == mig.id,

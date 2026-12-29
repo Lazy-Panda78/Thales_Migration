@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_actor, get_migration_or_404, require_api_key, serialize_job
 from app.db import get_db
 from app.models import Artifact, Job, Migration
-from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job
+from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job, reclaim_stale_inline_jobs
 from app.services.events import latest_artifact
 
 router = APIRouter(prefix="/api/migrations/{migration_id}/validation", tags=["validation"])
@@ -39,15 +39,16 @@ def run_validation(
     body = body or ValidationRunRequest()
     if latest_artifact(db, mig.id, "ddl") is None:
         raise HTTPException(status_code=400, detail="Generate DDL before running validation.")
+    reclaim_stale_inline_jobs(db)
     active = db.scalar(
         select(Job).where(
             Job.migration_id == mig.id,
-            Job.type == "validate",
+            Job.type.in_(["validate", "bulk_migration"]),
             Job.status.in_(["queued", "running"]),
         )
     )
     if active is not None:
-        raise HTTPException(status_code=409, detail=f"Validation job {active.id} is already {active.status}.")
+        raise HTTPException(status_code=409, detail=f"Cannot start validation while {active.type} job {active.id} is {active.status}.")
     job = enqueue_job(
         db,
         mig.id,

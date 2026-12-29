@@ -13,7 +13,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api import benchmark, bulk, cdc, connections, cutover, migrations, realtime, schema, validation
 from app.config import get_settings
-from app.db import create_all
+from app.db import create_all, session_scope
+from app.orchestration.jobs import dispatch_if_inline, reclaim_stale_inline_jobs
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -26,6 +27,14 @@ STATIC_DIR = Path(__file__).parent / "static"
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     create_all()
+    if get_settings().execution_mode == "inline":
+        try:
+            with session_scope() as s:
+                resume_ids = reclaim_stale_inline_jobs(s, on_startup=True)
+            for jid in resume_ids:
+                dispatch_if_inline(jid)
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("migration").warning("Startup inline job recovery skipped: %s", exc)
     yield
 
 

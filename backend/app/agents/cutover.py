@@ -279,10 +279,14 @@ class CutoverAgent:
         if freeze_source or cfg.cutover_auto_freeze_source:
             source.set_read_only(True)
             source_frozen = True
-            log_event(migration.id, "INFO", "cutover", "Source MySQL set to read_only=ON for cutover")
+            log_event(migration.id, "INFO", "cutover", "Source database set to read_only=ON for cutover")
 
         final_binlog = source.binlog_position()
         cdc_final = get_cdc_status(session, migration.id)
+        try:
+            source_ro_now = source.is_read_only()
+        except Exception:  # noqa: BLE001
+            source_ro_now = source_frozen
 
         # Final validation against the frozen consistency boundary
         final_validation = None
@@ -297,8 +301,11 @@ class CutoverAgent:
             save_artifact(session, migration.id, "validation_report", final_validation, status="final")
             if not final_validation["passed"] and not force:
                 if source_frozen:
-                    source.set_read_only(False)
-                raise ValueError("Final pre-cutover validation failed; aborted cutover and restored MySQL write access.")
+                    try:
+                        source.set_read_only(False)
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise ValueError("Final pre-cutover validation failed; aborted cutover and restored source write access.")
 
         # Record baseline target counts for rollback reconciliation check
         baseline_counts = {
@@ -311,7 +318,7 @@ class CutoverAgent:
             "forced": force,
             "reason": reason,
             "source_frozen": source_frozen,
-            "source_read_only_now": source.is_read_only(),
+            "source_read_only_now": source_ro_now,
             "final_binlog_position": final_binlog,
             "final_cdc_status": {
                 "status": cdc_final["status"],

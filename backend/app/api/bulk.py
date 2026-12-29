@@ -10,8 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_actor, get_migration_or_404, require_api_key, serialize_job
 from app.db import get_db
-from app.models import BulkCheckpoint, BulkTableProgress, Migration
-from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job
+from app.models import BulkCheckpoint, BulkTableProgress, Job, Migration
+from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job, reclaim_stale_inline_jobs
 from app.services.events import latest_artifact
 
 router = APIRouter(prefix="/api/migrations/{migration_id}/bulk", tags=["bulk"])
@@ -38,6 +38,33 @@ def start_bulk(
     body = body or BulkStartRequest()
     if latest_artifact(db, mig.id, "ddl") is None:
         raise HTTPException(status_code=400, detail="Generate and deploy DDL before starting bulk migration.")
+
+    reclaim_stale_inline_jobs(db)
+    conflict = db.scalar(
+        select(Job).where(
+            Job.migration_id == mig.id,
+            Job.type.in_(["bulk_migration", "validate"]),
+            Job.status.in_(["queued", "running"]),
+        )
+    )
+    if conflict is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot start bulk migration while {conflict.type} job {conflict.id} is {conflict.status}.",
+        )
+
+    # Gracefully stop any active CDC job before re-running bulk load so they do not contend on target writes
+    for cj in db.scalars(
+        select(Job).where(
+            Job.migration_id == mig.id,
+            Job.type == "cdc_sync",
+            Job.status.in_(["queued", "running"]),
+        )
+    ):
+        cj.stop_requested = True
+        if cj.status == "queued":
+            cj.status = "cancelled"
+
     params = body.model_dump(exclude={"sync"})
     # Only auto-launch continuous background CDC on async runs (keeps synchronous tests deterministic)
     params["auto_cdc"] = bool(body.auto_cdc and not body.sync)

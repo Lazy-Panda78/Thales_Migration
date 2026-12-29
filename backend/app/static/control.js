@@ -449,7 +449,7 @@ function schema() {
     </div>
     ${findingRows.length
       ? grid(['ID', 'Class', 'Object', 'Rule', 'Details & Recommendation', 'Approval'], findingRows)
-      : '<div class="empty-state"><p>Click <b>Discover from MySQL</b> or <b>Import DDL Offline</b> to run the 35 deterministic compatibility rules.</p></div>'}
+      : '<div class="empty-state"><p>Click <b>Discover from Source DB</b> or <b>Import SQL DDL Offline</b> to run the 35 deterministic compatibility rules.</p></div>'}
   </section></div>`
 
   const ddlSql = ddl?.full_sql || ''
@@ -457,7 +457,7 @@ function schema() {
   const ddlMeta = ddl
     ? `<b>Version v${ddlWrap.version}</b> · Status: ${esc(ddlWrap.status)} · Checksum: <code>${esc((ddlWrap.checksum || '').slice(0, 16))}</code> · Statements: <b>${ddl.statements?.length ?? 0}</b>`
       + (dep ? `<br><b>Last Deploy v${depWrap.version}</b> · Applied: ${dep.applied_count} · Already present: ${dep.already_present_count} · Verified: ${dep.verified ? 'YES' : 'NO'}${dep.deferred_indexes_count ? ` · Deferred indexes: ${dep.deferred_indexes_count}` : ''}` : '')
-    : 'Generate GoogleSQL DDL after discovering your MySQL schema.'
+    : 'Generate GoogleSQL DDL after discovering your source SQL schema.'
 
   const ddlHtml = `<section class="stack sqlbox">
     <div class="flex">
@@ -695,7 +695,7 @@ function cutoverPage() {
         <p class="sub">${esc(rd?.rollback_policy?.description || 'MySQL stays retained in read-only mode during observation; rollback re-enables writes and emits a target delta reconciliation report.')}</p>
       </div>
       <div class="actions">
-        <label class="checks-row" style="margin:0 4px"><input type="checkbox" id="freezeMysqlChk" ${appState.freezeSource ? 'checked' : ''}>Freeze MySQL (read_only=ON)</label>
+        <label class="checks-row" style="margin:0 4px"><input type="checkbox" id="freezeMysqlChk" ${appState.freezeSource ? 'checked' : ''}>Freeze Source DB (read_only=ON)</label>
         ${btn('execCutover', 'Execute Cutover', 'branch', 'primary')}
         ${btn('completeCutover', 'Mark Completed', 'check', 'outline')}
         ${btn('execRollback', 'Execute Rollback', 'reset', 'danger')}

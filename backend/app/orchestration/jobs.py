@@ -19,8 +19,8 @@ from app.agents.validator import ValidationAgent
 from app.config import get_settings
 from app.connectors.factory import make_source, make_target
 from app.db import session_scope
-from app.models import Job, Migration, utcnow
-from app.orchestration.state_machine import transition
+from app.models import BulkCheckpoint, BulkTableProgress, Job, Migration, utcnow
+from app.orchestration.state_machine import InvalidStateTransition, transition
 from app.schemas.inventory import SchemaInventory
 from app.services.cdc_monitor import get_cdc_status
 from app.services.events import latest_artifact, log_event, save_artifact
@@ -98,6 +98,88 @@ def reclaim_stale_jobs(session: Session) -> int:
         log_event(job.migration_id, "WARNING", "worker", f"Reclaimed stale job {job.id} -> {job.status}", job_id=job.id, session=session)
         count += 1
     return count
+
+
+def reclaim_stale_inline_jobs(session: Session, *, on_startup: bool = False) -> list[str]:
+    """Recover orphaned inline jobs left in 'running'/'queued' after a container restart or deploy.
+
+    Returns a list of newly enqueued `cdc_sync` job IDs to dispatch if a migration was actively in CDC_RUNNING.
+    """
+    cfg = get_settings()
+    if cfg.execution_mode != "inline":
+        return []
+
+    stmt = select(Job).where(Job.worker_id.is_(None), Job.status.in_(["queued", "running"]))
+    if not on_startup:
+        cutoff = utcnow() - timedelta(seconds=max(90, cfg.job_stale_after_seconds))
+        stmt = stmt.where(Job.heartbeat_at < cutoff)
+
+    orphans = list(session.scalars(stmt))
+    if not orphans:
+        return []
+
+    now = utcnow()
+    resume_cdc_migs: set[str] = set()
+    touched_bulk_migs: set[str] = set()
+
+    for job in orphans:
+        if job.type == "cdc_sync":
+            job.status = "stopped"
+            job.finished_at = now
+            job.error = "Interrupted by server restart — auto-resumed" if on_startup else "Reclaimed stale inline CDC job"
+            mig = session.get(Migration, job.migration_id)
+            if on_startup and mig is not None and mig.state == "CDC_RUNNING":
+                resume_cdc_migs.add(mig.id)
+        else:
+            job.status = "failed"
+            job.finished_at = now
+            job.error = (
+                "Interrupted by server restart — click Start/Resume to continue cleanly from checkpoint"
+                if on_startup
+                else "Reclaimed stale inline job (heartbeat timeout)"
+            )
+            if job.type == "bulk_migration":
+                touched_bulk_migs.add(job.migration_id)
+            mig = session.get(Migration, job.migration_id)
+            if mig is not None and mig.state in ("BULK_MIGRATION_RUNNING", "VALIDATION_RUNNING"):
+                transition(
+                    session,
+                    mig,
+                    "PAUSED",
+                    actor="system",
+                    reason=f"Recovered orphaned {job.type} job {job.id} after restart",
+                    force=True,
+                )
+        log_event(
+            job.migration_id,
+            "WARNING",
+            "orchestrator",
+            f"Recovered orphaned inline job {job.id} ({job.type}) -> {job.status}",
+            job_id=job.id,
+            session=session,
+        )
+
+    for mid in touched_bulk_migs:
+        for tp in session.scalars(
+            select(BulkTableProgress).where(BulkTableProgress.migration_id == mid, BulkTableProgress.status == "running")
+        ):
+            tp.status = "paused"
+        for cp in session.scalars(
+            select(BulkCheckpoint).where(BulkCheckpoint.migration_id == mid, BulkCheckpoint.status == "running")
+        ):
+            cp.status = "paused"
+
+    new_cdc_ids: list[str] = []
+    for mid in sorted(resume_cdc_migs):
+        cdc_job = enqueue_job(
+            session,
+            mid,
+            "cdc_sync",
+            params={"from_current": False, "dry_run": False},
+            requested_by="auto-cdc-recovery",
+        )
+        new_cdc_ids.append(cdc_job.id)
+    return new_cdc_ids
 
 
 def request_stop_active_jobs(session: Session, migration_id: str) -> int:
@@ -184,7 +266,8 @@ def execute_job(job_id: str) -> dict[str, Any]:
                 job.error = f"{type(exc).__name__}: {exc}"
                 job.finished_at = utcnow()
             mig = s.get(Migration, migration_id)
-            if mig and mig.state != "COMPLETED":
+            # Do not corrupt an actively running migration when a duplicate/conflicting job fails precondition
+            if mig and mig.state != "COMPLETED" and not isinstance(exc, InvalidStateTransition):
                 transition(s, mig, "FAILED", actor="worker", reason=f"{job_type}: {exc}", force=True)
             log_event(
                 migration_id, "ERROR", job_type, f"Job {job_id} failed: {exc}",

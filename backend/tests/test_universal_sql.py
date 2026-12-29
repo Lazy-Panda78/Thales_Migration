@@ -286,3 +286,50 @@ def test_universal_polling_cdc_insert_update_delete(tmp_path: Path):
         assert (2,) not in tgt.tables["notes"]
     finally:
         src.close()
+
+
+def test_inline_orphan_recovery_and_conflict_guards(env):
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.models import BulkCheckpoint, BulkTableProgress, Job, Migration
+    from app.orchestration.jobs import enqueue_job, reclaim_stale_inline_jobs
+
+    c = env["client"]
+    mig = c.post("/api/migrations", json={"name": "orphan-recovery"}).json()
+    mid = mig["id"]
+    c.post(f"/api/migrations/{mid}/discover-schema", json={"sync": True})
+    c.post(f"/api/migrations/{mid}/compatibility/approve", json={})
+    c.post(f"/api/migrations/{mid}/generate-ddl", json={"sync": True})
+    c.post(f"/api/migrations/{mid}/ddl/approve")
+    c.post(f"/api/migrations/{mid}/deploy-schema", json={"sync": True})
+
+    # Simulate an inline bulk job orphaned by container restart
+    orig_mode = get_settings().execution_mode
+    get_settings().execution_mode = "inline"
+    try:
+        with session_scope() as s:
+            j = enqueue_job(s, mid, "bulk_migration", params={}, requested_by="test")
+            j.status = "running"
+            j.worker_id = None
+            m = s.get(Migration, mid)
+            m.state = "BULK_MIGRATION_RUNNING"
+            s.add(BulkTableProgress(migration_id=mid, table_name="orders", load_order=1, status="running", total_rows=10, rows_copied=10))
+            s.add(BulkCheckpoint(migration_id=mid, table_name="orders", partition_id=0, status="running", rows_copied=10))
+            jid = j.id
+
+        # While running (fresh heartbeat), concurrent validation must return 409 without failing the migration
+        conflict = c.post(f"/api/migrations/{mid}/validation/run", json={"sync": False})
+        assert conflict.status_code == 409
+        assert c.get(f"/api/migrations/{mid}").json()["state"] == "BULK_MIGRATION_RUNNING"
+
+        # Startup recovery must cleanly pause stuck bulk progress + transition migration to PAUSED
+        with session_scope() as s:
+            reclaim_stale_inline_jobs(s, on_startup=True)
+            j_after = s.get(Job, jid)
+            assert j_after.status == "failed"
+            m_after = s.get(Migration, mid)
+            assert m_after.state == "PAUSED"
+            tp = s.query(BulkTableProgress).filter_by(migration_id=mid, table_name="orders").one()
+            assert tp.status == "paused"
+    finally:
+        get_settings().execution_mode = orig_mode
