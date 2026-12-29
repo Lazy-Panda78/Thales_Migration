@@ -45,15 +45,17 @@ gcloud --configuration=$GcloudConfig sql instances create $InstanceName `
   --availability-type=ZONAL `
   --backup-start-time=02:00 `
   --enable-bin-log `
-  --database-flags="binlog_row_image=FULL" `
+  --database-flags="binlog_row_image=full" `
   --authorized-networks=$authNetworks `
   --root-password=$plainPwd
+if ($LASTEXITCODE -ne 0) { throw "Cloud SQL instance creation failed." }
 
 $plainPwd = $null
 
 Write-Host "`nCreating database 'b2b_software_migration'..." -ForegroundColor Cyan
 gcloud --configuration=$GcloudConfig sql databases create b2b_software_migration `
   --instance=$InstanceName --project=$ProjectId
+if ($LASTEXITCODE -ne 0) { throw "Database creation failed." }
 
 Write-Host "`n=== Cloud SQL Instance Ready ===" -ForegroundColor Green
 gcloud --configuration=$GcloudConfig sql instances describe $InstanceName `
