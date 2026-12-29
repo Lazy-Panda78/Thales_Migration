@@ -257,10 +257,11 @@ def test_universal_polling_cdc_insert_update_delete(tmp_path: Path):
         }
         from app.agents.schema_deployer import SchemaDeployerAgent
         SchemaDeployerAgent().deploy(fk_tgt, fk_ddl)
-        # Target has (1, 10) plus a stale orphan-to-be pair (99, 990) deleted on source during pause,
+        # Target has (1, 10) with stale label on child 10 (simulating mid-bulk/paused UPDATE),
+        # plus a stale orphan-to-be pair (99, 990) deleted on source during pause,
         # and is missing (2, 20) inserted on source during bulk/pause.
         fk_tgt.write_rows("parents", ["parent_id", "name"], [[1, "p1"], [99, "stale_p"]])
-        fk_tgt.write_rows("children", ["child_id", "parent_id", "label"], [[10, 1, "c1"], [990, 99, "stale_c"]])
+        fk_tgt.write_rows("children", ["child_id", "parent_id", "label"], [[10, 1, "c1_stale_before_cdc"], [990, 99, "stale_c"]])
 
         seen_events: list[tuple[str, str, Any]] = []
         stop_fk = {"stop": False}
@@ -296,6 +297,12 @@ def test_universal_polling_cdc_insert_update_delete(tmp_path: Path):
         )
         t_fk.join(timeout=4)
         assert fk_summary["dlq_count"] == 0
+        assert fk_summary["stopped_by_request"] is True
+        assert fk_summary["status"] == "paused"
+        # Mid-bulk UPDATE on child 10 reconciled on cycle 1; unchanged parent 1 produced no spurious UPDATE
+        assert ("UPDATE", "children", (10,)) in seen_events
+        assert ("UPDATE", "parents", (1,)) not in seen_events
+        assert fk_tgt.tables["children"][(10,)]["label"] == "c1"
         # Parent inserts MUST precede child inserts; child deletes MUST precede parent deletes
         assert seen_events.index(("INSERT", "parents", (2,))) < seen_events.index(("INSERT", "children", (20,)))
         assert seen_events.index(("DELETE", "children", (990,))) < seen_events.index(("DELETE", "parents", (99,)))

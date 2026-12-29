@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_actor, get_migration_or_404, require_api_key, serialize_job
 from app.db import get_db
-from app.models import BulkCheckpoint, BulkTableProgress, Job, Migration
+from app.models import BulkCheckpoint, BulkTableProgress, Job, Migration, utcnow
 from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job, reclaim_stale_inline_jobs
 from app.services.events import latest_artifact
 
@@ -64,6 +64,7 @@ def start_bulk(
         cj.stop_requested = True
         if cj.status == "queued":
             cj.status = "cancelled"
+            cj.finished_at = utcnow()
 
     params = body.model_dump(exclude={"sync"})
     # Only auto-launch continuous background CDC on async runs (keeps synchronous tests deterministic)

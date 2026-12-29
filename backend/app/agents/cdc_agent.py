@@ -24,7 +24,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from app.agents.values import ConversionError, jsonable, make_converter
+from app.agents.values import ConversionError, canonical, jsonable, make_converter, row_digest
 from app.config import get_settings
 from app.connectors.base import SourceAdapter, TargetAdapter
 from app.connectors.errors import retry_call
@@ -83,6 +83,7 @@ class TableCdcSpec:
     pk: list[str]
     columns: list[str]
     converters: dict[str, Callable[[Any], Any]]
+    col_bases: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -164,7 +165,10 @@ def build_table_specs(
                 )
                 for c in cols_meta
             }
-            specs[tname] = TableCdcSpec(table=tname, pk=pk_cols, columns=col_names, converters=converters)
+            col_bases = {c["name"]: c.get("target_base") for c in cols_meta}
+            specs[tname] = TableCdcSpec(
+                table=tname, pk=pk_cols, columns=col_names, converters=converters, col_bases=col_bases
+            )
         return specs
 
     for tname, raw in DEFAULT_B2B_TABLE_SCHEMAS.items():
@@ -474,18 +478,47 @@ class _PollingSnapshotCdcStream:
             snap = self._snapshot_table(spec)
             # Zero-gap handoff from bulk load / paused CDC:
             # 1) Exclude source rows not yet present on target so cycle 1 emits INSERT (parent-first).
-            # 2) Seed extra target-only PKs so cycle 1 emits DELETE (child-first) for rows deleted during pause.
+            # 2) Mark rows whose canonical column values differ from target so cycle 1 emits UPDATE (parent-first).
+            # 3) Seed extra target-only PKs so cycle 1 emits DELETE (child-first) for rows deleted during bulk/pause.
             if self._target is not None and len(snap) <= 20000:
                 try:
                     tmap = table_mappings.get(tname) or {}
                     col_types = {c["name"]: c["target_base"] for c in tmap.get("columns", [])}
                     pk_types = [col_types.get(p, "INT64") for p in spec.pk]
-                    tgt_rows = self._target.fetch_range(tname, spec.pk, spec.pk, pk_types)
-                    tgt_pks = {tuple(r) for r in tgt_rows}
-                    src_pks = set(snap.keys())
-                    snap = {pk: val for pk, val in snap.items() if pk in tgt_pks}
-                    for stale_pk in tgt_pks - src_pks:
-                        snap[stale_pk] = ("__target_only__", dict(zip(spec.pk, stale_pk)))
+                    col_bases = [spec.col_bases.get(c) or col_types.get(c) for c in spec.columns]
+                    pk_indices = [spec.columns.index(p) for p in spec.pk]
+
+                    tgt_rows = self._target.fetch_range(tname, spec.columns, spec.pk, pk_types)
+                    tgt_by_pk: dict[tuple[Any, ...], bytes] = {}
+                    for trow in tgt_rows:
+                        tpk = tuple(trow[i] for i in pk_indices)
+                        tcanon = [canonical(v, b) for v, b in zip(trow, col_bases)]
+                        tgt_by_pk[tpk] = row_digest(tcanon)
+
+                    reconciled: dict[tuple[Any, ...], tuple[str, dict[str, Any]]] = {}
+                    matched_tgt_pks: set[tuple[Any, ...]] = set()
+                    for src_pk, (src_hash, src_row) in snap.items():
+                        try:
+                            conv_vals = [spec.converters[c](src_row.get(c)) for c in spec.columns]
+                            conv_pk = tuple(conv_vals[i] for i in pk_indices)
+                        except ConversionError:
+                            # Defer poison row to cycle 1 so CDCAgent isolates it to DLQ cleanly
+                            continue
+                        tgt_dig = tgt_by_pk.get(conv_pk)
+                        if tgt_dig is None:
+                            # Missing on target -> omit from baseline so cycle 1 emits INSERT
+                            continue
+                        matched_tgt_pks.add(conv_pk)
+                        src_canon = [canonical(v, b) for v, b in zip(conv_vals, col_bases)]
+                        if row_digest(src_canon) != tgt_dig:
+                            # Present on target but stale values -> force cycle 1 UPDATE
+                            reconciled[src_pk] = ("__target_stale__", src_row)
+                        else:
+                            reconciled[src_pk] = (src_hash, src_row)
+
+                    for stale_pk in tgt_by_pk.keys() - matched_tgt_pks:
+                        reconciled[stale_pk] = ("__target_only__", dict(zip(spec.pk, stale_pk)))
+                    snap = reconciled
                 except Exception:  # noqa: BLE001
                     pass
             self._state[tname] = snap
@@ -916,6 +949,9 @@ class CDCAgent:
         finally:
             if hasattr(stream_obj, "close"):
                 stream_obj.close()
+
+        if not stopped_by_request and should_stop():
+            stopped_by_request = True
 
         final_status = "paused" if stopped_by_request else "caught_up"
         _emit_heartbeat(final_status, force=True)

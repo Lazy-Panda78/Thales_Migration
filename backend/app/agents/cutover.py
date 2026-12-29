@@ -353,6 +353,7 @@ class CutoverAgent:
             cj.stop_requested = True
             if cj.status == "queued":
                 cj.status = "cancelled"
+                cj.finished_at = utcnow()
         if active_cdc:
             log_event(
                 migration.id,

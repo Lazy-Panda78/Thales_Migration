@@ -260,3 +260,76 @@ def test_cdc_default_b2b_schema_fallback_and_normalize_row():
         ("feature_id", "feature_code"),
     )
     assert normalized == {"feature_id": 42, "feature_code": "F-42"}
+
+
+def test_cdc_start_blocked_during_bulk_and_resume_preserves_auto_cdc(env, monkeypatch):
+    from app.models import Migration
+
+    dispatched: list[str] = []
+    monkeypatch.setattr("app.api.migrations.dispatch_if_inline", lambda jid: dispatched.append(jid))
+
+    c = env["client"]
+    mid = c.post("/api/migrations", json={"name": "cdc-resume-guards"}).json()["id"]
+    assert c.post(f"/api/migrations/{mid}/discover-schema", json={"sync": True}).status_code == 200
+    assert c.post(f"/api/migrations/{mid}/generate-ddl", json={"sync": True}).status_code == 200
+    assert c.post(f"/api/migrations/{mid}/ddl/approve").status_code == 200
+    assert c.post(f"/api/migrations/{mid}/deploy-schema", json={"sync": True}).status_code == 200
+
+    # Simulate an active bulk_migration job with auto_cdc=True
+    with session_scope() as s:
+        m = s.get(Migration, mid)
+        assert m is not None
+        m.state = "BULK_MIGRATION_RUNNING"
+        bj = enqueue_job(s, mid, "bulk_migration", params={"batch_size": 500, "workers": 4, "auto_cdc": True})
+        bj.status = "running"
+        bj_id = bj.id
+
+    # Direct POST /cdc/start must return 409 while bulk is active
+    cdc_conflict = c.post(f"/api/migrations/{mid}/cdc/start", json={})
+    assert cdc_conflict.status_code == 409
+
+    # Pause while in BULK_MIGRATION_RUNNING -> marks bulk stop_requested & transitions to PAUSED
+    pause_res = c.post(f"/api/migrations/{mid}/pause", json={"reason": "test pause"})
+    assert pause_res.status_code == 200
+    assert pause_res.json()["paused_from_state"] == "BULK_MIGRATION_RUNNING"
+
+    # Mark the stopped bulk job paused so resume can enqueue cleanly
+    with session_scope() as s:
+        bj_row = s.get(Job, bj_id)
+        assert bj_row is not None and bj_row.stop_requested is True
+        bj_row.status = "paused"
+
+    # Resume must re-enqueue bulk_migration preserving tuning params + auto_cdc=True + reset_checkpoints=False
+    resume_bulk = c.post(f"/api/migrations/{mid}/resume", json={})
+    assert resume_bulk.status_code == 200
+    resumed_job = resume_bulk.json()["job"]
+    assert resumed_job is not None and resumed_job["type"] == "bulk_migration"
+    assert resumed_job["id"] in dispatched
+    with session_scope() as s:
+        j_new = s.get(Job, resumed_job["id"])
+        assert j_new is not None
+        assert j_new.params["auto_cdc"] is True
+        assert j_new.params["reset_checkpoints"] is False
+        assert j_new.params["batch_size"] == 500
+        assert j_new.params["workers"] == 4
+        j_new.status = "completed"
+        m = s.get(Migration, mid)
+        assert m is not None
+        m.state = "CDC_RUNNING"
+        cj = enqueue_job(s, mid, "cdc_sync", params={"from_current": False, "dry_run": False})
+        cj.status = "running"
+        cj_id = cj.id
+
+    # Pause while in CDC_RUNNING -> Resume must automatically re-enqueue a new cdc_sync job
+    assert c.post(f"/api/migrations/{mid}/pause", json={"reason": "pause cdc"}).status_code == 200
+    with session_scope() as s:
+        cj_row = s.get(Job, cj_id)
+        assert cj_row is not None and cj_row.stop_requested is True
+
+    resume_cdc = c.post(f"/api/migrations/{mid}/resume", json={})
+    assert resume_cdc.status_code == 200
+    assert resume_cdc.json()["state"] == "CDC_RUNNING"
+    cdc_restarted = resume_cdc.json()["job"]
+    assert cdc_restarted is not None and cdc_restarted["type"] == "cdc_sync"
+    assert cdc_restarted["id"] != cj_id
+    assert cdc_restarted["id"] in dispatched

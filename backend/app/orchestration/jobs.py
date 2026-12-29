@@ -449,6 +449,7 @@ def _dispatch(
                             Job.migration_id == migration_id,
                             Job.type == "cdc_sync",
                             Job.status.in_(["queued", "running"]),
+                            Job.stop_requested.is_(False),
                         )
                     )
                     if existing_cdc is None:

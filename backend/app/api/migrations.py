@@ -23,8 +23,9 @@ from app.models import (
     MetricSample,
     Migration,
     StateTransition,
+    utcnow,
 )
-from app.orchestration.jobs import dispatch_if_inline, enqueue_job, request_stop_active_jobs
+from app.orchestration.jobs import dispatch_if_inline, enqueue_job, reclaim_stale_inline_jobs, request_stop_active_jobs
 from app.orchestration.state_machine import InvalidStateTransition, transition
 from app.services.cdc_monitor import get_cdc_status
 from app.services.connection_store import get_effective_source_config, get_effective_target_config
@@ -241,13 +242,68 @@ def resume_migration(
 ) -> dict[str, Any]:
     if mig.state not in ("PAUSED", "FAILED", "NEEDS_ATTENTION"):
         raise HTTPException(status_code=409, detail=f"Migration is in state '{mig.state}', not paused/failed.")
+    reclaim_stale_inline_jobs(db)
     restore_to = (body.target_state if body and body.target_state else None) or mig.paused_from_state or "TARGET_SCHEMA_READY"
     restarted_job = None
     if restore_to == "BULK_MIGRATION_RUNNING":
-        # Re-enqueue bulk migration from saved checkpoints
+        conflict = db.scalar(
+            select(Job).where(
+                Job.migration_id == mig.id,
+                Job.type.in_(["bulk_migration", "validate"]),
+                Job.status.in_(["queued", "running"]),
+            )
+        )
+        if conflict is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot resume bulk migration while {conflict.type} job {conflict.id} is {conflict.status}.",
+            )
+        for cj in db.scalars(
+            select(Job).where(
+                Job.migration_id == mig.id,
+                Job.type == "cdc_sync",
+                Job.status.in_(["queued", "running"]),
+            )
+        ):
+            cj.stop_requested = True
+            if cj.status == "queued":
+                cj.status = "cancelled"
+                cj.finished_at = utcnow()
+        # Preserve previous bulk parameters and keep auto_cdc enabled when resuming from checkpoint
+        prev_bulk = db.scalar(
+            select(Job)
+            .where(Job.migration_id == mig.id, Job.type == "bulk_migration")
+            .order_by(Job.created_at.desc())
+            .limit(1)
+        )
+        resume_params = dict(prev_bulk.params or {}) if prev_bulk else {}
+        resume_params["reset_checkpoints"] = False
+        resume_params["auto_cdc"] = bool(resume_params.get("auto_cdc", True))
         transition(db, mig, "TARGET_SCHEMA_READY", actor=actor, reason="Resuming bulk migration from checkpoint")
-        job = enqueue_job(db, mig.id, "bulk_migration", params={}, requested_by=actor)
+        job = enqueue_job(db, mig.id, "bulk_migration", params=resume_params, requested_by=actor)
         restarted_job = serialize_job(job)
+    elif restore_to == "CDC_RUNNING":
+        try:
+            transition(db, mig, "CDC_RUNNING", actor=actor, reason=(body.reason if body else None) or "Operator resumed CDC replication")
+        except InvalidStateTransition as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        existing_cdc = db.scalar(
+            select(Job).where(
+                Job.migration_id == mig.id,
+                Job.type == "cdc_sync",
+                Job.status.in_(["queued", "running"]),
+                Job.stop_requested.is_(False),
+            )
+        )
+        if existing_cdc is None:
+            job = enqueue_job(
+                db,
+                mig.id,
+                "cdc_sync",
+                params={"from_current": False, "dry_run": False},
+                requested_by=actor,
+            )
+            restarted_job = serialize_job(job)
     else:
         try:
             transition(db, mig, restore_to, actor=actor, reason=(body.reason if body else None) or "Operator resumed migration")

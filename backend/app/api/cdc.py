@@ -100,15 +100,26 @@ def start_cdc(
         raise HTTPException(status_code=409, detail="Cannot start CDC on a COMPLETED migration.")
 
     reclaim_stale_inline_jobs(db)
-    existing = db.scalar(
+    if mig.state == "BULK_MIGRATION_RUNNING":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot start CDC while bulk migration is running; CDC will auto-start upon bulk completion.",
+        )
+    conflict = db.scalar(
         select(Job).where(
             Job.migration_id == mig.id,
-            Job.type == "cdc_sync",
+            Job.type.in_(["cdc_sync", "bulk_migration"]),
             Job.status.in_(["queued", "running"]),
+            Job.stop_requested.is_(False),
         )
     )
-    if existing is not None:
-        raise HTTPException(status_code=409, detail=f"CDC job {existing.id} is already {existing.status}.")
+    if conflict is not None:
+        if conflict.type == "bulk_migration":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot start CDC while bulk_migration job {conflict.id} is {conflict.status}; CDC will auto-start upon completion.",
+            )
+        raise HTTPException(status_code=409, detail=f"CDC job {conflict.id} is already {conflict.status}.")
 
     params = req.model_dump(exclude={"sync"}, exclude_none=True)
     job = enqueue_job(db, mig.id, "cdc_sync", params=params, requested_by=actor)
