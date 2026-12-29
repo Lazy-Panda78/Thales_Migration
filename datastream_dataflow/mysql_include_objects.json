@@ -1,0 +1,13 @@
+{
+  "mysqlDatabases": [
+    {
+      "database": "b2b_software_migration",
+      "mysqlTables": [
+        { "table": "features" },
+        { "table": "customers" },
+        { "table": "products" },
+        { "table": "orders" }
+      ]
+    }
+  ]
+}
