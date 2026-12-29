@@ -415,11 +415,15 @@ class _PollingSnapshotCdcStream:
         *,
         source: SourceAdapter,
         specs: dict[str, TableCdcSpec],
+        target: TargetAdapter | None = None,
+        ddl_artifact: dict[str, Any] | None = None,
         poll_interval: float = 2.0,
         should_stop: Callable[[], bool] | None = None,
     ):
         self._source = source
         self._specs = specs
+        self._target = target
+        self._ddl_artifact = ddl_artifact or {}
         self._poll_interval = max(0.2, float(poll_interval))
         self._should_stop = should_stop or (lambda: False)
         self._closed = False
@@ -447,8 +451,21 @@ class _PollingSnapshotCdcStream:
         return snap
 
     def _init_baseline(self) -> None:
+        table_mappings = self._ddl_artifact.get("table_mappings") or {}
         for tname, spec in self._specs.items():
-            self._state[tname] = self._snapshot_table(spec)
+            snap = self._snapshot_table(spec)
+            # Zero-gap handoff from bulk load: exclude rows not yet present on target so cycle 1 catches them up
+            if self._target is not None and len(snap) <= 20000:
+                try:
+                    tmap = table_mappings.get(tname) or {}
+                    col_types = {c["name"]: c["target_base"] for c in tmap.get("columns", [])}
+                    pk_types = [col_types.get(p, "INT64") for p in spec.pk]
+                    tgt_rows = self._target.fetch_range(tname, spec.pk, spec.pk, pk_types)
+                    tgt_pks = {tuple(r) for r in tgt_rows}
+                    snap = {pk: val for pk, val in snap.items() if pk in tgt_pks}
+                except Exception:  # noqa: BLE001
+                    pass
+            self._state[tname] = snap
 
     def _watermark(self) -> tuple[str, int, str | None]:
         pos = None
@@ -629,6 +646,8 @@ class CDCAgent:
                     stream_obj = _PollingSnapshotCdcStream(
                         source=source,
                         specs=specs,
+                        target=target,
+                        ddl_artifact=ddl_artifact,
                         poll_interval=min(2.0, cfg.cdc_heartbeat_interval_seconds),
                         should_stop=should_stop,
                     )

@@ -496,7 +496,7 @@ function renderLagSparkline(history) {
 
 function cdcPage() {
   if (!appState.snapshot) {
-    return `<section class="empty-state"><h2>No migration selected</h2><p>Select or create a migration to manage real-time MySQL binlog CDC.</p></section>`
+    return `<section class="empty-state"><h2>No migration selected</h2><p>Select or create a migration to monitor automated real-time CDC replication.</p></section>`
   }
   const cdc = appState.cdc || appState.snapshot.cdc || {}
   const activeJob = cdc.active_job
@@ -504,44 +504,42 @@ function cdcPage() {
   const perTable = cdc.tables || {}
   const tableRows = Object.entries(perTable).map(([tbl, c]) => [
     esc(tbl),
-    fmt(c.inserts || c.INSERT || 0),
-    fmt(c.updates || c.UPDATE || 0),
-    fmt(c.deletes || c.DELETE || 0),
+    fmt(c.ins ?? c.inserts ?? c.INSERT ?? 0),
+    fmt(c.upd ?? c.updates ?? c.UPDATE ?? 0),
+    fmt(c.del ?? c.deletes ?? c.DELETE ?? 0),
   ])
+  const srcLabel = appState.connInfo?.source?.engine_label || 'Source SQL'
 
   const readinessHtml = readyCheck
     ? (readyCheck.error
         ? `<div class="banner-err">${esc(readyCheck.error)}</div>`
         : `<div class="${readyCheck.ready ? 'banner-ok' : 'banner-err'}">
-            <b>MySQL Binlog Readiness: ${readyCheck.ready ? 'READY' : 'NOT READY'}</b>
+            <b>CDC Readiness (${esc(readyCheck.engine || srcLabel)}): ${readyCheck.ready ? 'READY' : 'NOT READY'}</b>
             ${readyCheck.errors?.length ? '<br>' + readyCheck.errors.map(esc).join('<br>') : ''}
           </div>
           <pre style="margin-top:10px;max-height:220px;overflow:auto">${esc(JSON.stringify(readyCheck, null, 2))}</pre>`)
-    : '<p class="sub">Click <b>Check MySQL Binlog</b> to inspect <code>log_bin</code>, <code>binlog_format</code>, <code>binlog_row_image</code>, <code>gtid_mode</code>, and active binlog position.</p>'
+    : '<p class="sub">Click <b>Check CDC Readiness</b> to inspect source binlog / WAL LSN replication status.</p>'
 
   return `<section class="stack">
     <div class="flex">
       <div>
-        <h2>Real-Time CDC Replication (MySQL Binlog → Cloud Spanner)</h2>
-        <p class="sub">Active CDC Worker Job: ${badge(activeJob ? activeJob.status : 'Idle')}${activeJob ? ` · Job <code>${esc(activeJob.id)}</code>` : ''}</p>
+        <h2>Automated Real-Time CDC (${esc(srcLabel)} → Cloud Spanner)</h2>
+        <p class="sub">
+          Lifecycle: <b>Auto-starts when Bulk Load completes & auto-stops on Cutover</b> ·
+          Worker: ${badge(activeJob ? activeJob.status : (cdc.status || 'Standby'))}${activeJob ? ` · Job <code>${esc(activeJob.id)}</code>` : ''}
+        </p>
       </div>
       <div class="actions">
-        <div class="checks-row">
-          <label><input type="checkbox" id="cdcFromCurrent" ${appState.cdcFromCurrent ? 'checked' : ''}>From Current</label>
-          <label><input type="checkbox" id="cdcDryRun" ${appState.cdcDryRun ? 'checked' : ''}>Dry Run</label>
-        </div>
-        ${btn('cdcStart', 'Start CDC', 'play', 'primary')}
-        ${btn('cdcStop', 'Stop CDC', 'pause', 'danger')}
-        ${btn('cdcCheck', 'Check MySQL Binlog', 'db', 'outline')}
-        ${btn('cdcSampleHb', 'Send Sample Heartbeat', 'pulse', 'outline')}
+        ${activeJob ? btn('cdcStop', 'Stop CDC', 'pause', 'danger') : ''}
+        ${btn('cdcCheck', 'Check CDC Readiness', 'db', 'outline')}
       </div>
     </div>
 
     <div class="kv-grid">
-      <div class="kv-card"><small>Status</small><strong>${badge(cdc.status || 'no_data')}</strong><span>Source: ${esc(cdc.source || 'none')}</span></div>
+      <div class="kv-card"><small>Status</small><strong>${badge(cdc.status || 'no_data')}</strong><span>Mode: Automated CDC</span></div>
       <div class="kv-card"><small>Replication Lag</small><strong>${cdc.lag_seconds != null ? Number(cdc.lag_seconds).toFixed(2) + 's' : '—'}</strong><span>Threshold ≤ ${cdc.max_lag_threshold_seconds ?? 5}s</span></div>
-      <div class="kv-card"><small>Throughput</small><strong>${cdc.events_per_sec != null ? fmt(Math.round(cdc.events_per_sec)) + ' ev/s' : '—'}</strong><span>Applied: ${fmt(cdc.events_applied || 0)}</span></div>
-      <div class="kv-card"><small>Errors / DLQ</small><strong>${fmt(cdc.errors || 0)} / ${fmt(cdc.dlq_count || 0)}</strong><span>${cdc.heartbeat_age_seconds != null ? `Heartbeat ${cdc.heartbeat_age_seconds}s ago` : 'No heartbeat'}</span></div>
+      <div class="kv-card"><small>Throughput</small><strong>${cdc.events_per_sec != null ? Number(cdc.events_per_sec).toFixed(2) + ' ev/s' : '—'}</strong><span>Applied: ${fmt(cdc.events_applied || 0)}</span></div>
+      <div class="kv-card"><small>Errors / DLQ</small><strong>${fmt(cdc.errors || 0)} / ${fmt(cdc.dlq_count || 0)}</strong><span>${cdc.heartbeat_age_seconds != null ? `Heartbeat ${cdc.heartbeat_age_seconds}s ago` : 'Waiting for bulk completion'}</span></div>
     </div>
 
     ${renderLagSparkline(cdc.history)}
@@ -549,7 +547,7 @@ function cdcPage() {
 
   <div class="pair">
     <section class="stack">
-      <h2>Binlog / Offset & Checkpoint</h2>
+      <h2>WAL / Binlog Checkpoint</h2>
       <pre style="max-height:240px;overflow:auto">${esc(JSON.stringify({
         binlog_file: cdc.binlog_file ?? null,
         binlog_pos: cdc.binlog_pos ?? null,
@@ -566,7 +564,7 @@ function cdcPage() {
   </div>
 
   <section class="stack">
-    <div class="flex"><h2>MySQL Binlog Readiness Check</h2>${btn('cdcCheck', 'Re-Check', 'refresh', 'outline')}</div>
+    <div class="flex"><h2>Source CDC Readiness Check</h2>${btn('cdcCheck', 'Re-Check', 'refresh', 'outline')}</div>
     ${readinessHtml}
   </section>`
 }

@@ -24,6 +24,7 @@ class BulkStartRequest(BaseModel):
     workers: int | None = Field(default=None, ge=1, le=32)
     partitions_per_table: int | None = Field(default=None, ge=1, le=64)
     reset_checkpoints: bool = False
+    auto_cdc: bool = True
     sync: bool = False
 
 
@@ -37,11 +38,14 @@ def start_bulk(
     body = body or BulkStartRequest()
     if latest_artifact(db, mig.id, "ddl") is None:
         raise HTTPException(status_code=400, detail="Generate and deploy DDL before starting bulk migration.")
+    params = body.model_dump(exclude={"sync"})
+    # Only auto-launch continuous background CDC on async runs (keeps synchronous tests deterministic)
+    params["auto_cdc"] = bool(body.auto_cdc and not body.sync)
     job = enqueue_job(
         db,
         mig.id,
         "bulk_migration",
-        params=body.model_dump(exclude={"sync"}),
+        params=params,
         requested_by=actor,
     )
     db.commit()

@@ -332,6 +332,29 @@ class CutoverAgent:
         return plan
 
     def complete_cutover(self, session: Session, migration: Migration, *, actor: str, notes: str | None = None) -> dict[str, Any]:
+        # Automatically stop any active continuous CDC job now that cutover is complete
+        active_cdc = list(
+            session.scalars(
+                select(Job).where(
+                    Job.migration_id == migration.id,
+                    Job.type == "cdc_sync",
+                    Job.status.in_(["queued", "running"]),
+                )
+            )
+        )
+        for cj in active_cdc:
+            cj.stop_requested = True
+            if cj.status == "queued":
+                cj.status = "cancelled"
+        if active_cdc:
+            log_event(
+                migration.id,
+                "INFO",
+                "cutover",
+                f"Cutover completed — automatically stopped {len(active_cdc)} active CDC job(s).",
+                session=session,
+            )
+
         plan_art = latest_artifact(session, migration.id, "cutover_plan")
         report = {
             "completed_at": datetime.now(timezone.utc).isoformat(),
@@ -339,10 +362,11 @@ class CutoverAgent:
             "notes": notes,
             "cutover_plan_version": plan_art.version if plan_art else None,
             "final_binlog_position": plan_art.content.get("final_binlog_position") if plan_art else None,
+            "auto_stopped_cdc_jobs": len(active_cdc),
             "status": "COMPLETED",
         }
         save_artifact(session, migration.id, "cutover_report", report, status="final")
-        audit(session, migration.id, actor, "cutover_completed", {"notes": notes})
+        audit(session, migration.id, actor, "cutover_completed", {"notes": notes, "auto_stopped_cdc_jobs": len(active_cdc)})
         return report
 
     def rollback(

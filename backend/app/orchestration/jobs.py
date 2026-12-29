@@ -351,6 +351,7 @@ def _dispatch(
         finally:
             target.close()
 
+        auto_cdc_job_id: str | None = None
         with session_scope() as s:
             save_artifact(s, migration_id, "bulk_summary", res, status="final", job_id=job_id)
             mig = s.get(Migration, migration_id)
@@ -359,6 +360,34 @@ def _dispatch(
                 transition(s, mig, "PAUSED", actor=actor, reason="bulk migration paused at checkpoint")
             else:
                 transition(s, mig, "BULK_MIGRATION_COMPLETE", actor=actor, reason=f"{res['rows_copied_this_run']} rows")
+                if params.get("auto_cdc"):
+                    existing_cdc = s.scalar(
+                        select(Job).where(
+                            Job.migration_id == migration_id,
+                            Job.type == "cdc_sync",
+                            Job.status.in_(["queued", "running"]),
+                        )
+                    )
+                    if existing_cdc is None:
+                        cdc_job = enqueue_job(
+                            s,
+                            migration_id,
+                            "cdc_sync",
+                            params={"from_current": False, "dry_run": False},
+                            requested_by="auto-cdc",
+                        )
+                        auto_cdc_job_id = cdc_job.id
+                        log_event(
+                            migration_id,
+                            "INFO",
+                            "orchestrator",
+                            f"Bulk load complete — automatically triggered continuous CDC job {cdc_job.id}.",
+                            job_id=job_id,
+                            session=s,
+                        )
+        if auto_cdc_job_id:
+            res["auto_cdc_job_id"] = auto_cdc_job_id
+            dispatch_if_inline(auto_cdc_job_id)
         return res
 
     if job_type == "cdc_sync":
