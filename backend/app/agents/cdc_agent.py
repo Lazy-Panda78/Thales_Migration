@@ -13,6 +13,7 @@ control-plane agent architecture:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -161,9 +162,79 @@ def build_table_specs(
     return specs
 
 
+def _parse_log_pos(raw: Any) -> int:
+    """Convert MySQL integer binlog offset or PostgreSQL hex WAL LSN ('0/24D45D0') into an integer."""
+    if raw is None:
+        return 0
+    if isinstance(raw, int):
+        return raw
+    s = str(raw).strip()
+    if "/" in s:
+        hi, lo = s.split("/", 1)
+        return (int(hi, 16) << 32) | int(lo, 16)
+    try:
+        return int(s)
+    except ValueError:
+        return 0
+
+
 # ------------------------------------------------------------------------------ readiness check
 def check_mysql_cdc_readiness(source: SourceAdapter) -> dict[str, Any]:
-    """Read-only MySQL binlog readiness inspection (integrated from check_mysql_cdc.py)."""
+    """Read-only CDC readiness inspection (MySQL binlog or PostgreSQL/Universal snapshot CDC)."""
+    engine = str(getattr(source, "engine", "mysql") or "mysql").lower()
+    if engine not in ("mysql", "mariadb"):
+        pos = None
+        try:
+            pos = source.binlog_position()
+        except Exception:  # noqa: BLE001
+            pos = None
+        variables: dict[str, str] = {}
+        try:
+            if engine == "postgresql":
+                variables = source.server_variables(("server_version", "wal_level", "max_replication_slots", "max_wal_senders"))
+            else:
+                variables = source.server_variables(("version",))
+        except Exception:  # noqa: BLE001
+            pass
+        wal_logical = str(variables.get("wal_level", "")).lower() == "logical"
+        checks = [
+            {
+                "key": "universal_cdc",
+                "title": f"Universal SQL Change-Capture Stream ready ({engine})",
+                "passed": True,
+                "required": True,
+                "value": "polling-snapshot-diff",
+            },
+            {
+                "key": "wal_lsn",
+                "title": "WAL LSN watermark readable (PostgreSQL)" if engine == "postgresql" else "Primary-key snapshot tracking active",
+                "passed": True,
+                "required": False,
+                "value": pos or "pk-hash",
+            },
+        ]
+        if engine == "postgresql":
+            checks.append(
+                {
+                    "key": "wal_level",
+                    "title": "PostgreSQL wal_level=logical (recommended for slot streaming)",
+                    "passed": wal_logical,
+                    "required": False,
+                    "value": variables.get("wal_level", "unknown"),
+                }
+            )
+        return {
+            "ready": True,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "database": source.database,
+            "engine": engine,
+            "variables": variables,
+            "binlog_position": pos,
+            "checks": checks,
+            "errors": [],
+            "warnings": [c["title"] for c in checks if not c["required"] and not c["passed"]],
+        }
+
     var_names = (
         "version",
         "log_bin",
@@ -332,9 +403,127 @@ class _PyMySqlBinlogStream:
             pass
 
 
+class _PollingSnapshotCdcStream:
+    """Universal SQL CDC stream (PostgreSQL, Neon, SQLite, MSSQL, Oracle) via PK + row-hash diffing.
+
+    Detects INSERT, UPDATE, and DELETE events across all migrated tables in FK order without requiring
+    superuser replication slots, while recording the live PostgreSQL WAL LSN when available.
+    """
+
+    def __init__(
+        self,
+        *,
+        source: SourceAdapter,
+        specs: dict[str, TableCdcSpec],
+        poll_interval: float = 2.0,
+        should_stop: Callable[[], bool] | None = None,
+    ):
+        self._source = source
+        self._specs = specs
+        self._poll_interval = max(0.2, float(poll_interval))
+        self._should_stop = should_stop or (lambda: False)
+        self._closed = False
+        self._state: dict[str, dict[tuple[Any, ...], tuple[str, dict[str, Any]]]] = {}
+        self._init_baseline()
+
+    def _snapshot_table(self, spec: TableCdcSpec) -> dict[tuple[Any, ...], tuple[str, dict[str, Any]]]:
+        snap: dict[tuple[Any, ...], tuple[str, dict[str, Any]]] = {}
+        after = None
+        while True:
+            rows = self._source.fetch_chunk(spec.table, spec.columns, spec.pk, after=after, limit=2000)
+            if not rows:
+                break
+            for tup in rows:
+                row_dict = dict(zip(spec.columns, tup))
+                pk_tuple = tuple(row_dict[p] for p in spec.pk)
+                digest = hashlib.sha256(
+                    json.dumps([jsonable(v) for v in tup], separators=(",", ":"), default=str).encode("utf-8")
+                ).hexdigest()
+                snap[pk_tuple] = (digest, row_dict)
+            last_dict = dict(zip(spec.columns, rows[-1]))
+            after = [last_dict[p] for p in spec.pk]
+            if len(rows) < 2000:
+                break
+        return snap
+
+    def _init_baseline(self) -> None:
+        for tname, spec in self._specs.items():
+            self._state[tname] = self._snapshot_table(spec)
+
+    def _watermark(self) -> tuple[str, int, str | None]:
+        pos = None
+        try:
+            pos = self._source.binlog_position()
+        except Exception:  # noqa: BLE001
+            pos = None
+        if pos and pos.get("file"):
+            raw_pos = pos.get("position")
+            return str(pos["file"]), _parse_log_pos(raw_pos), (str(raw_pos) if isinstance(raw_pos, str) and "/" in raw_pos else pos.get("gtid_set"))
+        return getattr(self._source, "engine", "sql"), int(time.time()), None
+
+    def __iter__(self):
+        table_order = list(self._specs.keys())
+        while not self._closed and not self._should_stop():
+            # Sleep in short slices so stop requests exit promptly
+            slept = 0.0
+            while slept < self._poll_interval and not self._closed and not self._should_stop():
+                step = min(0.25, self._poll_interval - slept)
+                time.sleep(step)
+                slept += step
+            if self._closed or self._should_stop():
+                break
+
+            lf, lp, lsn = self._watermark()
+            now_ts = time.time()
+            any_change = False
+            next_state: dict[str, dict[tuple[Any, ...], tuple[str, dict[str, Any]]]] = {}
+            deletes_pending: list[tuple[str, list[dict[str, Any]]]] = []
+
+            # 1. Emit INSERTs and UPDATEs in parent-first order
+            for tname in table_order:
+                spec = self._specs[tname]
+                prev = self._state.get(tname, {})
+                curr = self._snapshot_table(spec)
+                next_state[tname] = curr
+
+                inserts: list[dict[str, Any]] = []
+                updates: list[dict[str, Any]] = []
+                deletes: list[dict[str, Any]] = []
+
+                for pk, (h, rdict) in curr.items():
+                    if pk not in prev:
+                        inserts.append({"values": rdict})
+                    elif prev[pk][0] != h:
+                        updates.append({"before_values": prev[pk][1], "after_values": rdict})
+                for pk, (_, rdict) in prev.items():
+                    if pk not in curr:
+                        deletes.append({"values": rdict})
+
+                if inserts:
+                    any_change = True
+                    yield CdcRowChange(op="INSERT", table=tname, rows=inserts, log_file=lf, log_pos=lp, timestamp=now_ts, gtid_set=lsn)
+                if updates:
+                    any_change = True
+                    yield CdcRowChange(op="UPDATE", table=tname, rows=updates, log_file=lf, log_pos=lp, timestamp=now_ts, gtid_set=lsn)
+                if deletes:
+                    deletes_pending.append((tname, deletes))
+
+            # 2. Emit DELETEs in reverse (child-first) FK order
+            for tname, del_rows in reversed(deletes_pending):
+                any_change = True
+                yield CdcRowChange(op="DELETE", table=tname, rows=del_rows, log_file=lf, log_pos=lp, timestamp=now_ts, gtid_set=lsn)
+
+            self._state = next_state
+            if not any_change:
+                yield CdcRowChange(op="HEARTBEAT", log_file=lf, log_pos=lp, timestamp=now_ts, gtid_set=lsn)
+
+    def close(self) -> None:
+        self._closed = True
+
+
 # ------------------------------------------------------------------------------ CDC Agent
 class CDCAgent:
-    """Streams MySQL binlog events into TargetAdapter with retries, DLQ isolation, and live heartbeats."""
+    """Streams MySQL binlog or Universal SQL CDC events into TargetAdapter with retries, DLQ isolation, and live heartbeats."""
 
     def resolve_start_position(
         self,
@@ -348,7 +537,7 @@ class CDCAgent:
     ) -> tuple[str, int, str | None, str]:
         """Resolve (log_file, log_pos, gtid_set, origin) using deterministic precedence."""
         if log_file and log_pos is not None:
-            return str(log_file), int(log_pos), None, "explicit_args"
+            return str(log_file), _parse_log_pos(log_pos), None, "explicit_args"
 
         if not from_current:
             # 1. Resume from latest control-plane DB CDC heartbeat checkpoint
@@ -356,13 +545,13 @@ class CDCAgent:
                 with session_scope() as s:
                     st = get_cdc_status(s, migration_id, history_limit=1)
                     if st.get("binlog_file") and st.get("binlog_pos") is not None:
-                        return str(st["binlog_file"]), int(st["binlog_pos"]), st.get("gtid_set"), "db_checkpoint"
+                        return str(st["binlog_file"]), _parse_log_pos(st["binlog_pos"]), st.get("gtid_set"), "db_checkpoint"
 
             # 2. Resume from shared checkpoint JSON file
             if checkpoint_file:
                 ckpt = load_checkpoint_file(checkpoint_file)
                 if ckpt is not None:
-                    return ckpt[0], ckpt[1], None, f"checkpoint_file ({Path(checkpoint_file).name})"
+                    return ckpt[0], _parse_log_pos(ckpt[1]), None, f"checkpoint_file ({Path(checkpoint_file).name})"
 
             # 3. Start from the exact binlog boundary captured before bulk migration began
             if migration_id:
@@ -370,13 +559,18 @@ class CDCAgent:
                     bulk_art = latest_artifact(s, migration_id, "bulk_summary")
                     sb = (bulk_art.content or {}).get("started_binlog") if bulk_art else None
                     if sb and sb.get("file") and sb.get("position") is not None:
-                        return str(sb["file"]), int(sb["position"]), sb.get("gtid_set"), "bulk_start_boundary"
+                        return str(sb["file"]), _parse_log_pos(sb["position"]), sb.get("gtid_set"), "bulk_start_boundary"
 
-        # 4. Current MySQL binlog head
+        # 4. Current source replication head (MySQL binlog or Postgres WAL LSN or snapshot timestamp)
         pos = source.binlog_position()
-        if not pos or not pos.get("file"):
-            raise RuntimeError("MySQL returned no active binary log position. Ensure log_bin=ON.")
-        return str(pos["file"]), int(pos["position"]), pos.get("gtid_set"), "current_binlog_head"
+        engine = str(getattr(source, "engine", "mysql") or "mysql").lower()
+        if pos and pos.get("file"):
+            raw_pos = pos.get("position")
+            gtid = pos.get("gtid_set") or (str(raw_pos) if isinstance(raw_pos, str) and "/" in raw_pos else None)
+            return str(pos["file"]), _parse_log_pos(raw_pos), gtid, "current_binlog_head"
+        if engine not in ("mysql", "mariadb"):
+            return engine, int(time.time()), None, "snapshot_baseline"
+        raise RuntimeError("MySQL returned no active binary log position. Ensure log_bin=ON.")
 
     def run(
         self,
@@ -430,26 +624,35 @@ class CDCAgent:
                     server_id=server_id,
                 )
             else:
-                host = getattr(source, "host", cfg.mysql_host)
-                port = int(getattr(source, "port", cfg.mysql_port))
-                user = getattr(source, "user", cfg.mysql_user)
-                password = getattr(source, "_password", cfg.mysql_password.get_secret_value())
-                ssl_ca = getattr(source, "ssl_ca", cfg.mysql_ssl_ca)
-                ssl_enabled = bool(getattr(source, "ssl_enabled", False) or ssl_ca)
-                stream_obj = _PyMySqlBinlogStream(
-                    host=host,
-                    port=port,
-                    user=user,
-                    password=password,
-                    database=source.database,
-                    server_id=server_id,
-                    log_file=cur_file,
-                    log_pos=cur_pos,
-                    tables=list(specs.keys()),
-                    ssl_ca=ssl_ca,
-                    ssl_enabled=ssl_enabled,
-                    heartbeat_seconds=min(2.0, cfg.cdc_heartbeat_interval_seconds),
-                )
+                engine = str(getattr(source, "engine", "mysql") or "mysql").lower()
+                if engine not in ("mysql", "mariadb"):
+                    stream_obj = _PollingSnapshotCdcStream(
+                        source=source,
+                        specs=specs,
+                        poll_interval=min(2.0, cfg.cdc_heartbeat_interval_seconds),
+                        should_stop=should_stop,
+                    )
+                else:
+                    host = getattr(source, "host", cfg.mysql_host)
+                    port = int(getattr(source, "port", cfg.mysql_port))
+                    user = getattr(source, "user", cfg.mysql_user)
+                    password = getattr(source, "_password", cfg.mysql_password.get_secret_value())
+                    ssl_ca = getattr(source, "ssl_ca", cfg.mysql_ssl_ca)
+                    ssl_enabled = bool(getattr(source, "ssl_enabled", False) or ssl_ca)
+                    stream_obj = _PyMySqlBinlogStream(
+                        host=host,
+                        port=port,
+                        user=user,
+                        password=password,
+                        database=source.database,
+                        server_id=server_id,
+                        log_file=cur_file,
+                        log_pos=cur_pos,
+                        tables=list(specs.keys()),
+                        ssl_ca=ssl_ca,
+                        ssl_enabled=ssl_enabled,
+                        heartbeat_seconds=min(2.0, cfg.cdc_heartbeat_interval_seconds),
+                    )
 
         if migration_id:
             log_event(

@@ -631,6 +631,15 @@ async function connectNeonRealtime(migrationId) {
     return false
   }
 
+  let gotLive = false
+  const fallbackTimer = setTimeout(() => {
+    if (!gotLive && rtClient === client) {
+      closeRealtime()
+      openSSEStream(migrationId)
+    }
+  }, 5000)
+  rtCleanups.push(() => clearTimeout(fallbackTimer))
+
   for (const s of streams) {
     const sub = client.subscribe(sealedMap[s])
     const stopRenew = renewSealedBeforeExpiry(sub, sealedMap[s], () => sealStream(s))
@@ -638,13 +647,18 @@ async function connectNeonRealtime(migrationId) {
 
     sub.onChange(snap => {
       if (snap.status === 'live') {
+        gotLive = true
+        clearTimeout(fallbackTimer)
         appState.realtimeMode = 'neon'
         appState.sseConnected = true
         appState.lastSync = Date.now()
         const p = $('aside .preview')
         if (p) p.innerHTML = ic('info', 17) + 'Neon Realtime'
       } else if (snap.status === 'error') {
-        console.warn('Neon Realtime stream error on', s, snap.error)
+        if (!gotLive && rtClient === client) {
+          closeRealtime()
+          openSSEStream(migrationId)
+        }
         return
       }
       if (!Array.isArray(snap.data) || !appState.snapshot) return
@@ -688,47 +702,52 @@ async function connectNeonRealtime(migrationId) {
   return true
 }
 
+function openSSEStream(migrationId) {
+  if (!migrationId) return
+  if (sseSource) { try { sseSource.close() } catch {} sseSource = null }
+  try {
+    sseSource = new EventSource(`/api/migrations/${migrationId}/stream?interval=2`)
+    sseSource.onopen = () => {
+      appState.sseConnected = true
+      appState.realtimeMode = 'sse'
+      const p = $('aside .preview')
+      if (p) p.innerHTML = ic('info', 17) + 'SSE · Live'
+    }
+    sseSource.addEventListener('update', ev => {
+      try {
+        const msg = JSON.parse(ev.data)
+        if (msg.snapshot) {
+          appState.snapshot = msg.snapshot
+          appState.cdc = msg.snapshot.cdc
+          appState.lastSync = Date.now()
+          appState.sseConnected = true
+          appState.realtimeMode = 'sse'
+        }
+        if (Array.isArray(msg.new_logs) && msg.new_logs.length) {
+          const seen = new Set(appState.logs.map(l => l.id))
+          for (const item of msg.new_logs) {
+            if (!seen.has(item.id)) appState.logs.push(item)
+          }
+          if (appState.logs.length > 300) appState.logs = appState.logs.slice(-300)
+        }
+        render()
+      } catch (e) {
+        console.warn('SSE parse error', e)
+      }
+    })
+    sseSource.onerror = () => {
+      appState.sseConnected = false
+    }
+  } catch {
+    appState.sseConnected = false
+  }
+}
+
 function connectSSE(migrationId) {
   closeRealtime()
   if (!migrationId) return
   connectNeonRealtime(migrationId).then(usingNeon => {
-    if (usingNeon) return
-    try {
-      sseSource = new EventSource(`/api/migrations/${migrationId}/stream?interval=2`)
-      sseSource.onopen = () => {
-        appState.sseConnected = true
-        appState.realtimeMode = 'sse'
-        const p = $('aside .preview')
-        if (p) p.innerHTML = ic('info', 17) + 'SSE · Live'
-      }
-      sseSource.addEventListener('update', ev => {
-        try {
-          const msg = JSON.parse(ev.data)
-          if (msg.snapshot) {
-            appState.snapshot = msg.snapshot
-            appState.cdc = msg.snapshot.cdc
-            appState.lastSync = Date.now()
-            appState.sseConnected = true
-            appState.realtimeMode = 'sse'
-          }
-          if (Array.isArray(msg.new_logs) && msg.new_logs.length) {
-            const seen = new Set(appState.logs.map(l => l.id))
-            for (const item of msg.new_logs) {
-              if (!seen.has(item.id)) appState.logs.push(item)
-            }
-            if (appState.logs.length > 300) appState.logs = appState.logs.slice(-300)
-          }
-          render()
-        } catch (e) {
-          console.warn('SSE parse error', e)
-        }
-      })
-      sseSource.onerror = () => {
-        appState.sseConnected = false
-      }
-    } catch {
-      appState.sseConnected = false
-    }
+    if (!usingNeon) openSSEStream(migrationId)
   })
 }
 

@@ -205,3 +205,73 @@ def test_api_parse_uri_and_engine_save(env):
     assert src_info["engine"] == "postgresql"
     assert src_info["dsn"] == "postgresql://dev@pg.example.com:5432/orders_db"
     assert "pw" not in str(src_info)
+
+
+def test_universal_polling_cdc_insert_update_delete(tmp_path: Path):
+    import threading
+    import time
+    from app.agents.cdc_agent import CDCAgent, _parse_log_pos, check_mysql_cdc_readiness
+
+    assert _parse_log_pos("0/24D45D0") == 0x24D45D0
+    assert _parse_log_pos("12345") == 12345
+
+    db_file = tmp_path / "cdc_demo.sqlite3"
+    con = sqlite3.connect(str(db_file))
+    con.executescript(
+        """
+        CREATE TABLE notes (note_id INTEGER PRIMARY KEY, title VARCHAR(100) NOT NULL);
+        INSERT INTO notes VALUES (1, 'initial');
+        """
+    )
+    con.commit()
+    con.close()
+
+    src = SQLiteSource(str(db_file))
+    tgt = FakeTarget()
+    try:
+        readiness = check_mysql_cdc_readiness(src)
+        assert readiness["ready"] is True
+
+        inv = SchemaDiscoveryAgent().discover(src, exact_counts=True)
+        ddl = DDLTransformerAgent().transform(inv)
+        from app.agents.schema_deployer import SchemaDeployerAgent
+        SchemaDeployerAgent().deploy(tgt, ddl)
+        tgt.write_rows("notes", ["note_id", "title"], [[1, "initial"]])
+
+        stop_flag = {"stop": False}
+
+        def mutate():
+            time.sleep(0.4)
+            c2 = sqlite3.connect(str(db_file))
+            c2.execute("INSERT INTO notes VALUES (2, 'added_live')")
+            c2.execute("UPDATE notes SET title = 'updated_live' WHERE note_id = 1")
+            c2.commit()
+            time.sleep(0.5)
+            c2.execute("DELETE FROM notes WHERE note_id = 2")
+            c2.commit()
+            c2.close()
+            time.sleep(0.6)
+            stop_flag["stop"] = True
+
+        t = threading.Thread(target=mutate, daemon=True)
+        t.start()
+        from app.agents.cdc_agent import _PollingSnapshotCdcStream, build_table_specs
+        specs = build_table_specs(ddl)
+        stream = _PollingSnapshotCdcStream(
+            source=src, specs=specs, poll_interval=0.2, should_stop=lambda: stop_flag["stop"]
+        )
+        summary = CDCAgent().run(
+            tgt,
+            src,
+            ddl_artifact=ddl,
+            event_stream=stream,
+            should_stop=lambda: stop_flag["stop"],
+        )
+        t.join(timeout=3)
+        assert summary["counts"]["INSERT"] == 1
+        assert summary["counts"]["UPDATE"] == 1
+        assert summary["counts"]["DELETE"] == 1
+        assert tgt.tables["notes"][(1,)]["title"] == "updated_live"
+        assert (2,) not in tgt.tables["notes"]
+    finally:
+        src.close()
