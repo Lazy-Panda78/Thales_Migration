@@ -7,7 +7,7 @@
 param(
   [string]$ProjectId = "project-e5f241e4-291d-45a2-97c",
   [string]$Region = "asia-south1",
-  [string]$JobName = "datastream-to-spanner-cdc",
+  [string]$JobName = "datastream-to-spanner-cdc-" + (Get-Date -Format "yyyyMMdd-HHmmss"),
   [string]$BucketName = "thales-datastream-cdc-project-e5f241e4",
   [string]$Prefix = "mysql-cdc/",
   [string]$StreamName = "mysql-to-spanner-cdc",
