@@ -26,12 +26,12 @@ $dlqDir = "gs://$BucketName/dlq/"
 $tempLocation = "gs://$BucketName/temp/"
 $stagingLocation = "gs://$BucketName/staging/"
 
-Write-Host "Launching Dataflow job '$JobName' in $Region (n1-standard-4, max-workers=1, Streaming Engine)..." -ForegroundColor Cyan
+Write-Host "Launching Dataflow job '$JobName' in $Region (e2-standard-4, max-workers=1, Streaming Engine)..." -ForegroundColor Cyan
 gcloud --configuration=$GcloudConfig dataflow flex-template run $JobName `
   --project=$ProjectId `
   --region=$Region `
   --template-file-gcs-location="gs://dataflow-templates-asia-south1/latest/flex/Cloud_Datastream_to_Spanner" `
-  --worker-machine-type="n1-standard-4" `
+  --worker-machine-type="e2-standard-4" `
   --max-workers=1 `
   --enable-streaming-engine `
   --staging-location=$stagingLocation `
