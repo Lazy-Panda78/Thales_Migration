@@ -30,7 +30,7 @@ $plainPwd = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
 [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
 
 Write-Host "`n=== 1. Creating Datastream MySQL source profile '$SourceProfile' ===" -ForegroundColor Cyan
-gcloud --configuration=$GcloudConfig datastream connection-profiles create $SourceProfile `
+$srcOp = gcloud --configuration=$GcloudConfig datastream connection-profiles create $SourceProfile `
   --location=$Region `
   --project=$ProjectId `
   --type=mysql `
@@ -39,20 +39,34 @@ gcloud --configuration=$GcloudConfig datastream connection-profiles create $Sour
   --mysql-port=$MysqlPort `
   --mysql-username=$MysqlUser `
   --mysql-password=$plainPwd `
-  --static-ip-connectivity
+  --static-ip-connectivity `
+  --format="value(name)"
 if ($LASTEXITCODE -ne 0) { throw "MySQL source profile creation failed." }
 
 $plainPwd = $null
 
 Write-Host "`n=== 2. Creating Datastream GCS destination profile '$DestProfile' ===" -ForegroundColor Cyan
-gcloud --configuration=$GcloudConfig datastream connection-profiles create $DestProfile `
+$dstOp = gcloud --configuration=$GcloudConfig datastream connection-profiles create $DestProfile `
   --location=$Region `
   --project=$ProjectId `
   --type=google-cloud-storage `
   --display-name="Thales GCS CDC Staging" `
   --bucket=$BucketName `
-  --root-path="/$Prefix"
+  --root-path="/$Prefix" `
+  --format="value(name)"
 if ($LASTEXITCODE -ne 0) { throw "GCS destination profile creation failed." }
+
+Write-Host "`nWaiting for connection profiles to finish creating..." -ForegroundColor Cyan
+foreach ($op in @($srcOp, $dstOp)) {
+  if ($op) {
+    $done = "false"
+    while ($done -ne "true") {
+      Start-Sleep -Seconds 5
+      $done = gcloud --configuration=$GcloudConfig datastream operations describe $op `
+        --location=$Region --project=$ProjectId --format="value(done)"
+    }
+  }
+}
 
 Write-Host "`n=== 3. Creating CDC-only Datastream stream '$StreamName' (Avro -> GCS) ===" -ForegroundColor Cyan
 gcloud --configuration=$GcloudConfig datastream streams create $StreamName `
