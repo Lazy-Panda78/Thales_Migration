@@ -201,6 +201,40 @@ class CdcHeartbeat(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class CdcCheckpoint(Base):
+    """Last source position whose changes are all on the target. Always a transaction boundary."""
+
+    __tablename__ = "cdc_checkpoints"
+
+    migration_id: Mapped[str] = mapped_column(ForeignKey("migrations.id", ondelete="CASCADE"), primary_key=True)
+    log_file: Mapped[str] = mapped_column(String(200))
+    log_pos: Mapped[int] = mapped_column(BigInteger)
+    gtid_set: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class CdcDeadLetter(Base):
+    """A change the target rejected. Stores the key only: replay re-reads the current row from the source."""
+
+    __tablename__ = "cdc_dead_letters"
+
+    id: Mapped[int] = mapped_column(IdInt, primary_key=True, autoincrement=True)
+    migration_id: Mapped[str] = mapped_column(ForeignKey("migrations.id", ondelete="CASCADE"), index=True)
+    table_name: Mapped[str] = mapped_column(String(200))
+    source_op: Mapped[str] = mapped_column(String(10))
+    source_pk: Mapped[Any] = mapped_column(JsonType)
+    key_hash: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending|replayed|superseded|discarded
+    error: Mapped[str] = mapped_column(Text)
+    log_file: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    log_pos: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)  # replay attempts
+    resolved_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class ManualCheck(Base):
     """Operator-confirmed checklist items for readiness / cutover / rollback."""
 
