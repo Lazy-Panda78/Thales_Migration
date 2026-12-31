@@ -18,6 +18,7 @@ from app.connectors.errors import retry_call
 from app.connectors.factory import make_source
 from app.db import session_scope
 from app.models import BulkCheckpoint, BulkTableProgress, utcnow
+from app.services import cdc_store
 from app.services.events import log_event, record_metric
 
 INT_PK_BASES = {"INT64"}
@@ -114,12 +115,16 @@ class BulkMigrationAgent:
                 if t in table_mappings and (filter_set is None or t.lower() in filter_set):
                     ordered_tables.append(t)
 
-        # Prepare progress & checkpoint rows
-        self._init_plan(
+        # Prepare progress & checkpoint rows. The boundary is stored in the same transaction, before any row is copied.
+        run_start_binlog = start_binlog
+        start_binlog = self._init_plan(
             migration_id, ordered_tables, table_mappings, probe_src,
             partitions_per_table=partitions_per_table,
             batch_size=batch_size,
             reset_checkpoints=reset_checkpoints,
+            full_restart=reset_checkpoints and filter_set is None,
+            start_binlog=start_binlog,
+            job_id=job_id,
         )
         probe_src.close()
 
@@ -175,7 +180,8 @@ class BulkMigrationAgent:
         record_metric(migration_id, "bulk_overall_mb_per_sec", overall_mbps)
 
         summary = {
-            "started_binlog": start_binlog,
+            "started_binlog": start_binlog,  # first run's boundary: where CDC must start
+            "run_started_binlog": run_start_binlog,
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "paused": paused,
             "tables_processed": len(ordered_tables),
@@ -209,9 +215,16 @@ class BulkMigrationAgent:
         partitions_per_table: int,
         batch_size: int,
         reset_checkpoints: bool,
-    ) -> None:
+        full_restart: bool,
+        start_binlog: dict[str, Any] | None,
+        job_id: str | None,
+    ) -> dict[str, Any] | None:
         with session_scope() as session:
+            boundary = cdc_store.ensure_bulk_boundary(
+                session, migration_id, start_binlog, restart=full_restart, job_id=job_id
+            )
             if reset_checkpoints:
+                cdc_store.supersede_tables(session, migration_id, ordered_tables, "Table is being reloaded in full")
                 for cp in session.scalars(select(BulkCheckpoint).where(BulkCheckpoint.migration_id == migration_id)):
                     if cp.table_name in ordered_tables:
                         session.delete(cp)
@@ -286,6 +299,7 @@ class BulkMigrationAgent:
                         session.add(BulkCheckpoint(migration_id=migration_id, table_name=tname, partition_id=0, status="pending"))
                 else:
                     session.add(BulkCheckpoint(migration_id=migration_id, table_name=tname, partition_id=0, status="pending"))
+        return boundary
 
     # ------------------------------------------------------------------ table & partition execution
     def _migrate_table(
