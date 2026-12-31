@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Sequence
 
-from app.connectors.base import ROW_COUNT_KEY, AggSpec
+from app.connectors.base import ROW_COUNT_KEY, AggSpec, Mutation
 from app.connectors.errors import TransientError
 
 
@@ -250,6 +250,8 @@ class FakeTarget:
         self.indexes: dict[str, str] = {}
         self.ddl_statements: list[str] = []
         self.transient_failures_remaining: int = 0
+        self.commits: int = 0
+        self.commit_hook: Any = None
 
     def ping(self) -> dict[str, Any]:
         return {"ok": True, "instance": "test-spanner-instance", "database": "thales", "tables": len(self.tables)}
@@ -330,6 +332,22 @@ class FakeTarget:
         store.pop(tuple(old_key), None)
         rec = dict(zip(columns, new_row))
         store[tuple(rec[c] for c in pk)] = rec
+
+    def apply_mutations(self, mutations: Sequence[Mutation]) -> None:
+        """Atomic, ordered commit. ``commit_hook`` lets tests fail or observe a commit before it takes effect."""
+        if self.transient_failures_remaining > 0:
+            self.transient_failures_remaining -= 1
+            raise TransientError("Simulated transient Spanner ABORTED error")
+        if self.commit_hook is not None:
+            self.commit_hook(list(mutations))
+        self.commits += 1
+        for m in mutations:
+            store = self.tables[m.table]
+            if m.kind == "delete":
+                store.pop(tuple(m.values), None)
+            else:
+                rec = dict(zip(m.columns, m.values))
+                store[tuple(rec[c] for c in self.pks[m.table])] = rec
 
     def count(self, table: str) -> int:
         return len(self.tables.get(table, {}))
