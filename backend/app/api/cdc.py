@@ -1,19 +1,20 @@
 """CDC lifecycle control, MySQL binlog readiness inspection, checkpoint & heartbeat APIs."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.agents.cdc_agent import check_mysql_cdc_readiness
 from app.api.deps import get_actor, get_migration_or_404, require_api_key, serialize_job
 from app.connectors.factory import make_source
 from app.db import get_db
-from app.models import Job, Migration, utcnow
+from app.models import CdcDeadLetter, Job, Migration, utcnow
 from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job, reclaim_stale_inline_jobs
+from app.services import cdc_store
 from app.services.cdc_monitor import get_cdc_status, record_heartbeat
 from app.services.events import audit
 
@@ -30,6 +31,15 @@ class CdcStartRequest(BaseModel):
     max_events: int | None = Field(default=None, ge=1)
     checkpoint_file: str | None = None
     sync: bool = False  # set true for bounded runs / tests (with max_events)
+
+
+class DeadLetterReplayRequest(BaseModel):
+    ids: list[int] | None = Field(default=None, min_length=1, max_length=1000)  # default: every pending entry
+    sync: bool = False
+
+
+class DeadLetterDiscardRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=1000)
 
 
 class CdcHeartbeatRequest(BaseModel):
@@ -108,7 +118,7 @@ def start_cdc(
     conflict = db.scalar(
         select(Job).where(
             Job.migration_id == mig.id,
-            Job.type.in_(["cdc_sync", "bulk_migration"]),
+            Job.type.in_(["cdc_sync", "cdc_replay_dlq", "bulk_migration"]),
             Job.status.in_(["queued", "running"]),
             Job.stop_requested.is_(False),
         )
@@ -119,7 +129,7 @@ def start_cdc(
                 status_code=409,
                 detail=f"Cannot start CDC while bulk_migration job {conflict.id} is {conflict.status}; CDC will auto-start upon completion.",
             )
-        raise HTTPException(status_code=409, detail=f"CDC job {conflict.id} is already {conflict.status}.")
+        raise HTTPException(status_code=409, detail=f"{conflict.type} job {conflict.id} is already {conflict.status}.")
 
     params = req.model_dump(exclude={"sync"}, exclude_none=True)
     job = enqueue_job(db, mig.id, "cdc_sync", params=params, requested_by=actor)
@@ -182,3 +192,91 @@ def ingest_cdc_heartbeat(
         "lag_seconds": hb.lag_seconds,
         "recorded_at": hb.created_at.isoformat() if hb.created_at else None,
     }
+
+
+# ------------------------------------------------------------------------------ dead letters
+@router.get("/dlq")
+def list_dead_letters(
+    mig: Migration = Depends(get_migration_or_404),
+    db: Session = Depends(get_db),
+    status: Literal["pending", "replayed", "superseded", "discarded", "all"] = "pending",
+    table: str | None = None,
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Changes the target rejected. Entries hold the row key and the error, never the row values."""
+    stmt = select(CdcDeadLetter).where(CdcDeadLetter.migration_id == mig.id)
+    if status != "all":
+        stmt = stmt.where(CdcDeadLetter.status == status)
+    if table:
+        stmt = stmt.where(CdcDeadLetter.table_name == table)
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    rows = db.scalars(stmt.order_by(CdcDeadLetter.id.asc()).limit(limit).offset(offset))
+    return {
+        "pending": cdc_store.pending_count(db, mig.id),
+        "total": total,
+        "items": [cdc_store.serialize_dead_letter(r) for r in rows],
+    }
+
+
+@router.post("/dlq/replay", status_code=202, dependencies=[Depends(require_api_key)])
+def replay_dead_letters(
+    body: DeadLetterReplayRequest | None = None,
+    mig: Migration = Depends(get_migration_or_404),
+    db: Session = Depends(get_db),
+    actor: str = Depends(get_actor),
+) -> dict[str, Any]:
+    """Repair dead-lettered rows from the current source data. CDC must be stopped first."""
+    req = body or DeadLetterReplayRequest()
+    if mig.state in ("CUTOVER_IN_PROGRESS", "COMPLETED"):
+        raise HTTPException(status_code=409, detail=f"Cannot replay dead letters while the migration is {mig.state}.")
+    reclaim_stale_inline_jobs(db)
+    conflict = db.scalar(
+        select(Job).where(
+            Job.migration_id == mig.id,
+            Job.type.in_(["cdc_sync", "cdc_replay_dlq", "bulk_migration", "validate"]),
+            Job.status.in_(["queued", "running"]),
+        )
+    )
+    if conflict is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot replay dead letters while {conflict.type} job {conflict.id} is {conflict.status}.",
+        )
+    params = {"ids": req.ids} if req.ids is not None else {}
+    job = enqueue_job(db, mig.id, "cdc_replay_dlq", params=params, requested_by=actor)
+    audit(db, mig.id, actor, "cdc_dlq_replay_requested", {"job_id": job.id, **params})
+    db.commit()
+    job_id = job.id
+
+    if req.sync:
+        try:
+            result = execute_job(job_id)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        db.expire_all()
+        job = db.get(Job, job_id)
+        return {"job": serialize_job(job) if job else {"id": job_id}, "result": result}
+
+    dispatch_if_inline(job_id)
+    return {"job": serialize_job(job), "accepted": True}
+
+
+@router.post("/dlq/{entry_id}/discard", dependencies=[Depends(require_api_key)])
+def discard_dead_letter(
+    entry_id: int,
+    body: DeadLetterDiscardRequest,
+    mig: Migration = Depends(get_migration_or_404),
+    db: Session = Depends(get_db),
+    actor: str = Depends(get_actor),
+) -> dict[str, Any]:
+    """Accept that this row stays different on the target. Recorded in the audit log."""
+    dl = db.get(CdcDeadLetter, entry_id)
+    if dl is None or dl.migration_id != mig.id:
+        raise HTTPException(status_code=404, detail=f"Dead letter {entry_id} not found")
+    if dl.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Dead letter {entry_id} is already {dl.status}.")
+    cdc_store.resolve(dl, "discarded", actor=actor, note=body.reason)
+    audit(db, mig.id, actor, "cdc_dlq_discarded", {"id": dl.id, "table": dl.table_name, "reason": body.reason})
+    db.commit()
+    return cdc_store.serialize_dead_letter(dl)
