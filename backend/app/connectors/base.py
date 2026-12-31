@@ -16,6 +16,16 @@ class AggSpec:
         return f"{self.kind}:{self.column}"
 
 
+@dataclass(frozen=True)
+class Mutation:
+    """One idempotent write to one target key. ``values`` is the full row for upserts and the key for deletes."""
+
+    kind: str  # upsert | delete
+    table: str
+    columns: tuple[str, ...]  # row columns for upserts, primary-key columns for deletes
+    values: tuple[Any, ...]
+
+
 ROW_COUNT_KEY = "count:*"
 
 
@@ -61,6 +71,7 @@ class TargetAdapter(Protocol):
     def write_rows(self, table: str, columns: list[str], rows: list[Sequence[Any]]) -> None: ...
     def delete_keys(self, table: str, keys: list[Sequence[Any]]) -> None: ...
     def replace_row(self, table: str, columns: list[str], old_key: Sequence[Any], new_row: Sequence[Any]) -> None: ...
+    def apply_mutations(self, mutations: Sequence[Mutation]) -> None: ...
     def list_tables(self) -> set[str]: ...
     def list_columns(self) -> dict[str, dict[str, dict[str, Any]]]: ...
     def list_indexes(self) -> dict[str, str]: ...

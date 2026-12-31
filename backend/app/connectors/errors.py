@@ -39,6 +39,26 @@ def is_transient(exc: BaseException) -> bool:
     return getattr(exc, "transient", False) is True
 
 
+def is_row_level_error(exc: BaseException) -> bool:
+    """True when the target or a converter rejected the data itself, so other rows can still succeed.
+
+    Anything else that is permanent (missing permission, missing table, a programming error) affects every row and
+    must stop the pipeline instead of sending each row to the dead-letter queue.
+    """
+    try:
+        from google.api_core import exceptions as gexc
+
+        if isinstance(exc, (gexc.InvalidArgument, gexc.FailedPrecondition, gexc.AlreadyExists, gexc.OutOfRange)):
+            return True
+        if isinstance(exc, gexc.NotFound):
+            return "parent row" in str(exc).lower()  # interleaved child without its parent; a missing table is fatal
+        if isinstance(exc, gexc.GoogleAPICallError):
+            return False
+    except ImportError:  # pragma: no cover
+        pass
+    return isinstance(exc, (ValueError, TypeError)) and not is_transient(exc)
+
+
 class TransientError(Exception):
     transient = True
 

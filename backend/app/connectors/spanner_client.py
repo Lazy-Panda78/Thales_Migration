@@ -13,7 +13,7 @@ from google.cloud.spanner_v1 import param_types
 
 from app.config import Settings
 from app.connectors import sql_builders as sb
-from app.connectors.base import AggSpec
+from app.connectors.base import AggSpec, Mutation
 
 _PARAM_TYPES = {
     "INT64": param_types.INT64, "STRING": param_types.STRING, "NUMERIC": param_types.NUMERIC,
@@ -27,6 +27,17 @@ _clients: dict[tuple, spanner.Client] = {}
 
 def _base_type(spanner_type: str) -> str:
     return spanner_type.split("(")[0].strip().upper()
+
+
+def _group_mutations(mutations: Sequence[Mutation]) -> list[tuple[str, str, tuple[str, ...], list[list[Any]]]]:
+    """Merge consecutive mutations of the same kind, table and columns without changing their order."""
+    groups: list[tuple[str, str, tuple[str, ...], list[list[Any]]]] = []
+    for m in mutations:
+        if groups and groups[-1][:3] == (m.kind, m.table, m.columns):
+            groups[-1][3].append(list(m.values))
+        else:
+            groups.append((m.kind, m.table, m.columns, [list(m.values)]))
+    return groups
 
 
 class SpannerTarget:
@@ -198,6 +209,17 @@ class SpannerTarget:
         with self.database.batch() as batch:
             batch.delete(table=table, keyset=spanner.KeySet(keys=[list(old_key)]))
             batch.insert_or_update(table=table, columns=columns, values=[list(new_row)])
+
+    def apply_mutations(self, mutations: Sequence[Mutation]) -> None:
+        """Commit ordered upserts and deletes atomically. Neighbouring upserts to one table share a mutation."""
+        if not mutations:
+            return
+        with self.database.batch() as batch:
+            for kind, table, columns, rows in _group_mutations(mutations):
+                if kind == "delete":
+                    batch.delete(table=table, keyset=spanner.KeySet(keys=rows))
+                else:
+                    batch.insert_or_update(table=table, columns=columns, values=rows)
 
     def fetch_range(
         self, table: str, columns: list[str], pk: list[str], pk_types: list[str],
