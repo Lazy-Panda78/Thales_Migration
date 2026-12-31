@@ -249,7 +249,7 @@ def resume_migration(
         conflict = db.scalar(
             select(Job).where(
                 Job.migration_id == mig.id,
-                Job.type.in_(["bulk_migration", "validate"]),
+                Job.type.in_(["bulk_migration", "validate", "cdc_replay_dlq"]),
                 Job.status.in_(["queued", "running"]),
             )
         )

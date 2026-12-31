@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.agents.bulk_loader import BulkMigrationAgent
 from app.agents.cdc_agent import CDCAgent
+from app.agents.cdc_replay import DeadLetterReplayAgent
 from app.agents.compatibility import CompatibilityAgent
 from app.agents.ddl_transformer import DDLTransformerAgent
 from app.agents.schema_deployer import SchemaDeployerAgent
@@ -34,11 +35,12 @@ JOB_TYPES = {
     "deploy_schema",
     "bulk_migration",
     "cdc_sync",
+    "cdc_replay_dlq",
     "validate",
 }
 
 # Jobs that apply source changes to the target. Only one may write to a migration at a time.
-CDC_WRITER_JOBS = ("cdc_sync",)
+CDC_WRITER_JOBS = ("cdc_sync", "cdc_replay_dlq")
 
 
 def enqueue_job(
@@ -303,7 +305,13 @@ def execute_job(job_id: str) -> dict[str, Any]:
                 job.finished_at = utcnow()
             mig = s.get(Migration, migration_id)
             # Do not corrupt an actively running migration when a duplicate/conflicting job fails precondition
-            if mig and mig.state != "COMPLETED" and not isinstance(exc, InvalidStateTransition):
+            # and a failed dead-letter replay leaves its entries pending without affecting the migration itself.
+            if (
+                mig
+                and mig.state != "COMPLETED"
+                and job_type != "cdc_replay_dlq"
+                and not isinstance(exc, InvalidStateTransition)
+            ):
                 transition(s, mig, "FAILED", actor="worker", reason=f"{job_type}: {exc}", force=True)
             log_event(
                 migration_id, "ERROR", job_type, f"Job {job_id} failed: {exc}",
@@ -510,6 +518,28 @@ def _dispatch(
             res["auto_cdc_job_id"] = auto_cdc_job_id
             dispatch_if_inline(auto_cdc_job_id)
         return res
+
+    if job_type == "cdc_replay_dlq":
+        with session_scope() as s:
+            ddl_art = latest_artifact(s, migration_id, "ddl")
+            ddl_content = dict(ddl_art.content) if ddl_art is not None else None
+        _wait_for_cdc_writers(migration_id, job_id, lambda: _is_stop_requested(job_id))
+        src = make_source(mig_options)
+        tgt = make_target(mig_options)
+        try:
+            return DeadLetterReplayAgent().run(
+                migration_id,
+                ddl_content,
+                src,
+                tgt,
+                ids=params.get("ids"),
+                actor=actor,
+                job_id=job_id,
+                should_stop=lambda: _is_stop_requested(job_id),
+            )
+        finally:
+            src.close()
+            tgt.close()
 
     if job_type == "cdc_sync":
         _wait_for_cdc_writers(migration_id, job_id, lambda: _is_stop_requested(job_id))

@@ -43,7 +43,7 @@ def run_validation(
     active = db.scalar(
         select(Job).where(
             Job.migration_id == mig.id,
-            Job.type.in_(["validate", "bulk_migration"]),
+            Job.type.in_(["validate", "bulk_migration", "cdc_replay_dlq"]),
             Job.status.in_(["queued", "running"]),
         )
     )
