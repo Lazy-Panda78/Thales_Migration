@@ -74,6 +74,11 @@ If your GCP organization enforces `iam.disableServiceAccountKeyCreation`:
 - `POST /api/migrations/{id}/cdc/start` — start continuous CDC (auto-resumes from DB checkpoint, file checkpoint, or bulk start binlog boundary)
 - `GET /api/migrations/{id}/cdc/status` — live lag, throughput, DLQ & per-table counters
 - `POST /api/migrations/{id}/cdc/stop` — graceful stop with checkpoint flush
+- `GET /api/migrations/{id}/cdc/dlq` — rows the target rejected (key and error only)
+- `POST /api/migrations/{id}/cdc/dlq/replay` — repair rejected rows from the current source data (stop CDC first)
+- `POST /api/migrations/{id}/cdc/dlq/{entry_id}/discard` — accept a difference, with an audited reason
+
+Checkpoints, outage handling, dead letters, settings and limitations are described in [docs/CDC_CONSISTENCY.md](docs/CDC_CONSISTENCY.md).
 
 ### Option B: Standalone CLI Scripts (`backend/scripts/`)
 ```bash
