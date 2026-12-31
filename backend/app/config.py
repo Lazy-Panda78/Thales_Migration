@@ -78,6 +78,12 @@ class Settings(BaseSettings):
     cdc_max_retries: int = 5
     cdc_retry_base_delay: float = 0.5
     cdc_max_dlq_events: int = 100
+    cdc_max_commit_rows: int = 2000             # rows per target commit (also capped by the mutation limit)
+    cdc_max_buffered_rows: int = 10000          # larger source transactions are written in several commits
+    cdc_group_commit_lag_seconds: float = 2.0   # combine whole transactions into one commit only when this far behind
+    cdc_group_commit_max_seconds: float = 1.0   # never hold a finished transaction longer than this
+    cdc_checkpoint_interval_seconds: float = 1.0
+    cdc_outage_max_seconds: float = 900.0       # wait this long for source/target to return before stopping
 
     # --- cutover ------------------------------------------------------------------
     cutover_auto_freeze_source: bool = False  # needs SUPER / SYSTEM_VARIABLES_ADMIN on MySQL
