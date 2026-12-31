@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import threading
+import time
 import traceback
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
@@ -34,6 +36,9 @@ JOB_TYPES = {
     "cdc_sync",
     "validate",
 }
+
+# Jobs that apply source changes to the target. Only one may write to a migration at a time.
+CDC_WRITER_JOBS = ("cdc_sync",)
 
 
 def enqueue_job(
@@ -200,6 +205,37 @@ def _is_stop_requested(job_id: str) -> bool:
     with session_scope() as s:
         j = s.get(Job, job_id)
         return bool(j and j.stop_requested)
+
+
+def _wait_for_cdc_writers(
+    migration_id: str, job_id: str, should_stop: Callable[[], bool], timeout: float = 60.0
+) -> None:
+    """Wait until CDC jobs that started before this one have finished writing.
+
+    Stopping CDC is asynchronous: its last commit can land after the stop request. If a second writer started in that
+    window, the late commit could overwrite a newer value on the target.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        alive_since = utcnow() - timedelta(seconds=get_settings().job_stale_after_seconds)
+        with session_scope() as s:
+            me = s.get(Job, job_id)
+            started = me.started_at if me is not None else None
+            blocker = s.scalar(
+                select(Job.id).where(
+                    Job.migration_id == migration_id,
+                    Job.id != job_id,
+                    Job.type.in_(CDC_WRITER_JOBS),
+                    Job.status == "running",
+                    Job.started_at <= started,
+                    Job.heartbeat_at >= alive_since,  # a crashed worker no longer writes
+                )
+            )
+        if blocker is None or should_stop():
+            return
+        if time.monotonic() >= deadline:
+            raise InvalidStateTransition(f"CDC job {blocker} is still running; stop it and try again.")
+        time.sleep(0.2)
 
 
 def _heartbeat_loop(job_id: str, stop_ev: threading.Event) -> None:
@@ -382,6 +418,7 @@ def _dispatch(
         return {"deployment_version": art.version, **res}
 
     if job_type == "bulk_migration":
+        _wait_for_cdc_writers(migration_id, job_id, lambda: _is_stop_requested(job_id))
         with session_scope() as s:
             ddl_art = latest_artifact(s, migration_id, "ddl")
             if ddl_art is None:
@@ -475,6 +512,7 @@ def _dispatch(
         return res
 
     if job_type == "cdc_sync":
+        _wait_for_cdc_writers(migration_id, job_id, lambda: _is_stop_requested(job_id))
         with session_scope() as s:
             ddl_art = latest_artifact(s, migration_id, "ddl")
             ddl_content = dict(ddl_art.content) if ddl_art is not None else None

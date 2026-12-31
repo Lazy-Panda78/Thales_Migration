@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.models import CdcHeartbeat, Job, utcnow
+from app.services import cdc_store
 from app.services.events import record_metric
 
 
@@ -73,6 +74,12 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+def _dlq_count(latest: CdcHeartbeat, pending: int) -> int:
+    if (latest.checkpoint or {}).get("durable"):
+        return pending  # replay and discard change the durable count after the last heartbeat
+    return max(pending, latest.dlq_count)
+
+
 def get_cdc_status(session: Session, migration_id: str, history_limit: int = 30) -> dict[str, Any]:
     cfg = get_settings()
     now = utcnow()
@@ -96,6 +103,8 @@ def get_cdc_status(session: Session, migration_id: str, history_limit: int = 30)
         .order_by(Job.created_at.desc())
         .limit(1)
     )
+    # Dead letters are durable; a heartbeat can also carry the count of an external connector, so report the larger.
+    pending_dlq = cdc_store.pending_count(session, migration_id)
     active_job_info = (
         {"id": active_job.id, "status": active_job.status, "started_at": active_job.started_at.isoformat() if active_job.started_at else None}
         if active_job
@@ -128,7 +137,7 @@ def get_cdc_status(session: Session, migration_id: str, history_limit: int = 30)
             "events_applied": int(d.get("events_applied", 0)),
             "events_per_sec": d.get("events_per_sec"),
             "errors": int(d.get("errors", 0)),
-            "dlq_count": int(d.get("dlq_count", 0)),
+            "dlq_count": max(pending_dlq, int(d.get("dlq_count", 0))),
             "tables": d.get("tables") or {},
             "checkpoint": d,
             "active_job": active_job_info,
@@ -153,7 +162,7 @@ def get_cdc_status(session: Session, migration_id: str, history_limit: int = 30)
             "events_applied": 0,
             "events_per_sec": None,
             "errors": 0,
-            "dlq_count": 0,
+            "dlq_count": pending_dlq,
             "tables": {},
             "checkpoint": None,
             "active_job": active_job_info,
@@ -183,7 +192,7 @@ def get_cdc_status(session: Session, migration_id: str, history_limit: int = 30)
         "events_applied": latest.events_applied,
         "events_per_sec": latest.events_per_sec,
         "errors": latest.errors,
-        "dlq_count": latest.dlq_count,
+        "dlq_count": _dlq_count(latest, pending_dlq),
         "tables": latest.tables or {},
         "checkpoint": latest.checkpoint,
         "active_job": active_job_info,
