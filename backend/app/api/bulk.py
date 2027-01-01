@@ -24,6 +24,7 @@ class BulkStartRequest(BaseModel):
     workers: int | None = Field(default=None, ge=1, le=32)
     partitions_per_table: int | None = Field(default=None, ge=1, le=64)
     reset_checkpoints: bool = False
+    remove_extra_rows: bool = False  # after the load, delete target rows that the source no longer has
     auto_cdc: bool = True
     sync: bool = False
 
@@ -43,7 +44,7 @@ def start_bulk(
     conflict = db.scalar(
         select(Job).where(
             Job.migration_id == mig.id,
-            Job.type.in_(["bulk_migration", "validate"]),
+            Job.type.in_(["bulk_migration", "validate", "cdc_replay_dlq", "cutover_prepare"]),
             Job.status.in_(["queued", "running"]),
         )
     )

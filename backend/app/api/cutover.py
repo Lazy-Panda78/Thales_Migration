@@ -5,15 +5,18 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agents.cutover import CutoverAgent, update_manual_check
-from app.api.deps import get_actor, get_migration_or_404, require_api_key
+from app.api.deps import get_actor, get_migration_or_404, require_api_key, serialize_job
 from app.connectors.factory import make_source, make_target
 from app.db import get_db
-from app.models import Migration
+from app.models import Job, Migration
+from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job
 from app.orchestration.state_machine import InvalidStateTransition, transition
-from app.services.events import latest_artifact
+from app.services import cdc_managed
+from app.services.events import audit, latest_artifact
 
 router = APIRouter(prefix="/api/migrations/{migration_id}/cutover", tags=["cutover"])
 
@@ -21,6 +24,13 @@ router = APIRouter(prefix="/api/migrations/{migration_id}/cutover", tags=["cutov
 class ChecklistUpdateRequest(BaseModel):
     status: str = Field(..., pattern="^(pending|done|not_applicable)$")
     note: str | None = None
+
+
+class CutoverPrepareRequest(BaseModel):
+    freeze_source: bool = False  # set MySQL read_only; otherwise confirm with writes_stopped
+    writes_stopped: bool = False
+    quick: bool = False  # compare counts and sums instead of every row; recorded in the report
+    sync: bool = False
 
 
 class CutoverApproveRequest(BaseModel):
@@ -66,6 +76,43 @@ def patch_checklist(
         "updated_by": mc.updated_by,
         "updated_at": mc.updated_at.isoformat() if mc.updated_at else None,
     }
+
+
+@router.post("/prepare", status_code=202, dependencies=[Depends(require_api_key)])
+def prepare_cutover(
+    body: CutoverPrepareRequest | None = None,
+    mig: Migration = Depends(get_migration_or_404),
+    db: Session = Depends(get_db),
+    actor: str = Depends(get_actor),
+) -> dict[str, Any]:
+    """Drain managed CDC and compare the data while the source takes no writes. Required before /approve."""
+    body = body or CutoverPrepareRequest()
+    if not cdc_managed.is_managed(db, mig.id):
+        raise HTTPException(status_code=409, detail="This migration has no managed change stream; use /cutover/approve.")
+    if mig.state not in ("CDC_RUNNING", "CUTOVER_READY"):
+        raise HTTPException(status_code=409, detail=f"Cannot prepare the cutover while the migration is {mig.state}.")
+    if not body.freeze_source and not body.writes_stopped:
+        raise HTTPException(status_code=422, detail="Set freeze_source, or confirm writes_stopped after stopping all writers.")
+    conflict = db.scalar(
+        select(Job).where(Job.migration_id == mig.id, Job.type != "cdc_sync", Job.status.in_(["queued", "running"]))
+    )
+    if conflict is not None:
+        raise HTTPException(status_code=409, detail=f"{conflict.type} job {conflict.id} is {conflict.status}.")
+    params = body.model_dump(exclude={"sync"})
+    job = enqueue_job(db, mig.id, "cutover_prepare", params=params, requested_by=actor)
+    audit(db, mig.id, actor, "cutover_prepare_requested", {"job_id": job.id, **params})
+    db.commit()
+    job_id = job.id
+    if not body.sync:
+        dispatch_if_inline(job_id)
+        return {"job": serialize_job(job), "accepted": True}
+    try:
+        result = execute_job(job_id)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    db.expire_all()
+    done = db.get(Job, job_id)
+    return {"job": serialize_job(done) if done else {"id": job_id}, "result": result}
 
 
 @router.post("/approve", dependencies=[Depends(require_api_key)])
@@ -156,7 +203,9 @@ def cutover_reports(mig: Migration = Depends(get_migration_or_404), db: Session 
     plan = latest_artifact(db, mig.id, "cutover_plan")
     complete = latest_artifact(db, mig.id, "cutover_report")
     rb = latest_artifact(db, mig.id, "rollback_report")
+    drain = latest_artifact(db, mig.id, "cdc_drain")
     return {
+        "cutover_preparation": drain.content if drain else None,
         "cutover_plan": plan.content if plan else None,
         "cutover_report": complete.content if complete else None,
         "rollback_report": rb.content if rb else None,

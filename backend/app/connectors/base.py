@@ -16,6 +16,35 @@ class AggSpec:
         return f"{self.kind}:{self.column}"
 
 
+@dataclass(frozen=True)
+class Mutation:
+    """One idempotent write to one target key. ``values`` is the full row for upserts and the key for deletes."""
+
+    kind: str  # upsert | delete
+    table: str
+    columns: tuple[str, ...]  # row columns for upserts, primary-key columns for deletes
+    values: tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class RowVersion:
+    """Which source change a target row reflects. ``digest`` separates different changes at one position."""
+
+    seq: int
+    pos: int
+    digest: str
+
+
+@dataclass(frozen=True)
+class VersionedMutation:
+    key_hash: str
+    version: RowVersion
+    mutation: Mutation
+
+
+# Target table that stores one RowVersion per replicated key, including deleted keys.
+VERSION_TABLE = "cdc_row_versions"
+
 ROW_COUNT_KEY = "count:*"
 
 
@@ -52,7 +81,7 @@ class TargetAdapter(Protocol):
     def fetch_range(
         self, table: str, columns: list[str], pk: list[str], pk_types: list[str],
         after: Sequence[Any] | None = None, until: Sequence[Any] | None = None,
-        lower: Any = None, upper: Any = None,
+        lower: Any = None, upper: Any = None, limit: int | None = None,
     ) -> list[tuple]: ...
     def read_keys(self, table: str, columns: list[str], keys: list[Sequence[Any]]) -> list[tuple]: ...
     def aggregates(self, table: str, specs: list[AggSpec], column_types: dict[str, str]) -> dict[str, Any]: ...
@@ -61,6 +90,9 @@ class TargetAdapter(Protocol):
     def write_rows(self, table: str, columns: list[str], rows: list[Sequence[Any]]) -> None: ...
     def delete_keys(self, table: str, keys: list[Sequence[Any]]) -> None: ...
     def replace_row(self, table: str, columns: list[str], old_key: Sequence[Any], new_row: Sequence[Any]) -> None: ...
+    def apply_mutations(self, mutations: Sequence[Mutation]) -> None: ...
+    def ensure_version_table(self) -> None: ...
+    def apply_versioned(self, scope: str, changes: Sequence[VersionedMutation]) -> list[str]: ...
     def list_tables(self) -> set[str]: ...
     def list_columns(self) -> dict[str, dict[str, dict[str, Any]]]: ...
     def list_indexes(self) -> dict[str, str]: ...

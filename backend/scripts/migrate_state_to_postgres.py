@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -22,7 +22,14 @@ from app.models import (
     AuditEvent,
     BulkCheckpoint,
     BulkTableProgress,
+    CdcCheckpoint,
+    CdcDeadLetter,
+    CdcFile,
     CdcHeartbeat,
+    CdcIssue,
+    CdcParkedKey,
+    CdcStream,
+    CdcTableBoundary,
     ConnectionConfig,
     Job,
     LogEvent,
@@ -45,6 +52,13 @@ ORDERED_MODELS = [
     LogEvent,
     MetricSample,
     CdcHeartbeat,
+    CdcCheckpoint,
+    CdcDeadLetter,
+    CdcStream,
+    CdcFile,
+    CdcParkedKey,
+    CdcTableBoundary,
+    CdcIssue,
     ManualCheck,
 ]
 
@@ -57,6 +71,10 @@ SERIAL_TABLES = [
     "log_events",
     "metric_samples",
     "cdc_heartbeats",
+    "cdc_dead_letters",
+    "cdc_files",
+    "cdc_parked_keys",
+    "cdc_issues",
     "manual_checks",
 ]
 
@@ -83,14 +101,18 @@ def migrate_state(source_url: str, pg_url: str, batch_size: int = 500) -> dict[s
     src_engine = _make_engine(source_url)
     dst_engine = _make_engine(pg_url)
 
-    # Create all 12 tables on target PostgreSQL
+    # Create all control-plane tables on target PostgreSQL
     Base.metadata.create_all(dst_engine)
 
     copied: dict[str, int] = {}
     is_pg = dst_engine.dialect.name == "postgresql"
 
     with Session(src_engine) as src, Session(dst_engine) as dst:
+        existing = set(inspect(src_engine).get_table_names())  # older state databases lack newer tables
         for model in ORDERED_MODELS:
+            if model.__tablename__ not in existing:
+                copied[model.__tablename__] = 0
+                continue
             rows = list(src.scalars(select(model)))
             cols = [c.name for c in model.__table__.columns]
             payloads = [{c: getattr(row, c) for c in cols} for row in rows]

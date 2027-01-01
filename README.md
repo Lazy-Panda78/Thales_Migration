@@ -70,7 +70,7 @@ The **Thales Enterprise Database Migration Framework** is a production-grade, **
 | **1** | **Schema Discovery & Compatibility** | Live MySQL `INFORMATION_SCHEMA` + offline DDL parser; **35 deterministic YAML rules**; 16 live findings (`F-0001`–`F-0016`) assessed & approved | ✅ **100%** |
 | **2** | **GoogleSQL DDL Transformation** | Deterministic MySQL → Spanner type/index/FK generator (`16` statements in `0.008s`), Fast Bulk Mode (deferred secondary indexes), idempotent deployer | ✅ **100%** |
 | **3** | **Resumable Parallel Bulk Load** | FK topological loader, pipelined prefetch, dynamic 80k mutation guard, binary-split poison-row isolation, **3,065,024 rows** loaded across 2 pause/resume cycles | ✅ **100%** |
-| **4** | **Real-Time MySQL Binlog CDC** | `mysql-replication` ROW binlog streaming (`INSERT`/`UPDATE`/`DELETE`), FK-ordered micro-batches, idempotent mutations, Dead-Letter Queue, lag heartbeat | ✅ **100%** |
+| **4** | **Managed MySQL CDC** | Google Cloud Datastream to Cloud Storage, versioned idempotent writes, dead letters, lag probe, verified cutover drain | ✅ **100%** |
 | **5** | **Multi-Level Data Validation** | 6-level validator (schema, counts, aggregates, **6-worker SHA-256 + XOR/SUM64 hashes**, samples, 2s `HASH_JOIN` FK orphans) — **0 discrepancies** | ✅ **100%** |
 | **6** | **Guarded Cutover & Rollback** | 5 automated readiness gates, 4-step operator checklist, pre-cutover freshness validation, reversible rollback reconciliation & finalization | ✅ **100%** |
 | **7** | **Benchmarking, Scalability & TCO** | Live telemetry capture (`894 r/s` aggregate, `4,003 r/s` validation), `100 PU → 4,000 PU` scaling projections (`1M → 100M` rows), TCO & downtime model | ✅ **100%** |
@@ -106,7 +106,7 @@ flowchart LR
         A1["Schema Discovery &<br/>35-Rule Engine"]
         A2["GoogleSQL DDL &<br/>Idempotent Deployer"]
         A3["Parallel Bulk Loader<br/>(80k Mutation Guard)"]
-        A4["Binlog CDC Agent<br/>(ROW + DLQ)"]
+        A4["Managed CDC Consumer<br/>(Datastream + DLQ)"]
         A5["6-Level Validator<br/>(6x SHA-256 + HASH_JOIN)"]
     end
 
@@ -146,7 +146,7 @@ stateDiagram-v2
     BULK_LOAD_PAUSED --> BULK_LOAD_RUNNING: Operator Resume (Keyset PK)
     BULK_LOAD_RUNNING --> BULK_LOAD_COMPLETE: 100% Rows Committed (0 Rejected)
 
-    BULK_LOAD_COMPLETE --> CDC_RUNNING: Start Binlog CDC (Optional)
+    BULK_LOAD_COMPLETE --> CDC_RUNNING: Start CDC (Optional)
     BULK_LOAD_COMPLETE --> VALIDATION_RUNNING: Run 6-Level Validation
     CDC_RUNNING --> VALIDATION_RUNNING: Run 6-Level Validation
 
@@ -261,7 +261,7 @@ Unlike prompt-based or LLM-assisted migration prototypes, every agent in this fr
 | **2. 35-Rule Compatibility Engine** | [`backend/app/agents/compatibility.py`](backend/app/agents/compatibility.py)<br/>[`backend/app/rules/compatibility_rules.yaml`](backend/app/rules/compatibility_rules.yaml) | Evaluates **35 deterministic rules** covering monotonic PK hotspotting (`SEQUENTIAL_PK_HOTSPOT`), `AUTO_INCREMENT`, unsigned `BIGINT`, `DATETIME` timezone semantics, case-insensitive collations (`utf8mb4_0900_ai_ci`), `ENUM`/`SET`, `JSON`, full-text indexes, triggers, stored procedures, and Spanner row/index limits. Classifies findings as `AUTO_FIXABLE`, `CONVERTIBLE`, `WARNING`, or `BLOCKER`. |
 | **3. GoogleSQL DDL & Deployer** | [`backend/app/agents/ddl_transformer.py`](backend/app/agents/ddl_transformer.py)<br/>[`backend/app/agents/schema_deployer.py`](backend/app/agents/schema_deployer.py) | Emits FK-topologically ordered Cloud Spanner GoogleSQL DDL with SHA-256 artifact checksums, optional **Fast Bulk Mode** (defers secondary indexes until after bulk load), dry-run simulation, and idempotent Spanner deployment (detects already-present tables/indexes/FKs cleanly in `0.85s`). |
 | **4. Parallel Bulk Migration Agent** | [`backend/app/agents/bulk_loader.py`](backend/app/agents/bulk_loader.py) | Keyset PK pagination (no slow `OFFSET`), background reader prefetching, **dynamic 80,000 Spanner mutation-per-commit budget** (auto-calculating columns + index amplification), exponential backoff for transient gRPC/network errors, **binary-split poison-row isolation**, and live Pause/Resume durability. |
-| **5. Real-Time Binlog CDC Agent** | [`backend/app/agents/cdc_agent.py`](backend/app/agents/cdc_agent.py) | Streams MySQL `ROW`-format binlog events (`WriteRowsEvent`, `UpdateRowsEvent`, `DeleteRowsEvent`) via `mysql-replication`, batches changes in FK parent-first (`INSERT/UPDATE`) and child-first (`DELETE`) order, applies idempotent `INSERT_OR_UPDATE` / `DELETE` Spanner mutations, persists binlog file/pos/GTID checkpoints, monitors lag via heartbeat, and routes malformed events to a Dead-Letter Queue (DLQ). |
+| **5. Managed CDC (Datastream)** | [`backend/app/agents/cdc_consumer.py`](backend/app/agents/cdc_consumer.py)<br/>[`backend/app/services/cdc_stream.py`](backend/app/services/cdc_stream.py) | Google Cloud Datastream writes MySQL changes to Cloud Storage; the worker applies them with a per-row version check in one Spanner transaction, so repeated, late and reordered files are harmless. Dead letters, schema-change detection and a verified cutover drain. See [`MANAGED_CDC.md`](backend/docs/MANAGED_CDC.md). |
 | **6. 6-Level Validation Agent** | [`backend/app/agents/validator.py`](backend/app/agents/validator.py) | Executes six independent verification layers: **(1)** Schema parity, **(2)** Exact row counts, **(3)** Numeric aggregates (`MIN`/`MAX`/`SUM`/`AVG`), **(4)** **Parallel 6-worker SHA-256 + commutative XOR/SUM64 row hashes** across 100% of rows, **(5)** Deterministic spot-check samples, and **(6)** **2-second `HASH_JOIN` FK orphan check** on Spanner. Includes auto-reconnect for long runs. |
 | **7. Cutover & Rollback Controller** | [`backend/app/agents/cutover.py`](backend/app/agents/cutover.py) | Enforces 5 automated readiness gates + 4-item operator checklist before cutover, supports freshness-verified final validation, reversible rollback to MySQL with discrepancy reconciliation, and immutable completion audit logs. |
 | **8. Neon Postgres + Realtime Layer** | [`backend/app/db.py`](backend/app/db.py)<br/>[`backend/app/services/neon_realtime.py`](backend/app/services/neon_realtime.py) | Persists 12 metadata tables in **Neon Serverless Postgres 18.7**. Signs 5 read-only live SQL queries (`migration`, `bulk`, `jobs`, `logs`, `state_history`) using server-side **Compact-JWE (`dir` + `A256GCM` + HKDF-SHA-256)** tokens so the browser streams real-time database changes directly via `@neon/realtime/client` without exposing database credentials. |
@@ -280,7 +280,7 @@ Interactive OpenAPI/Swagger docs are served live at **`http://localhost:8000/doc
 | **Neon Realtime** | `GET /api/realtime/config`<br/>`GET /api/realtime/migrations/{id}/subscriptions` | Return Neon Realtime client endpoint & issue 5 short-lived server-sealed Compact-JWE live-SQL tokens |
 | **Schema & DDL** | `POST /api/migrations/{id}/schema/discover`<br/>`POST /api/migrations/{id}/schema/approve-findings`<br/>`POST /api/migrations/{id}/schema/generate-ddl`<br/>`POST /api/migrations/{id}/schema/approve-ddl`<br/>`POST /api/migrations/{id}/schema/deploy` | Discover live/offline schema, evaluate 35 compatibility rules, approve findings, generate & approve GoogleSQL DDL, and deploy idempotently to Spanner |
 | **Bulk Load** | `POST /api/migrations/{id}/bulk/start`<br/>`POST /api/migrations/{id}/bulk/pause` · `/resume`<br/>`GET /api/migrations/{id}/bulk/progress` | Launch FK-ordered bulk load, pause/resume cleanly at PK checkpoints, stream per-table progress & throughput |
-| **CDC Replication** | `GET /api/migrations/{id}/cdc/preflight`<br/>`POST /api/migrations/{id}/cdc/start` · `/stop`<br/>`POST /api/migrations/{id}/cdc/heartbeat`<br/>`GET /api/migrations/{id}/cdc/status` · `/dlq` | Inspect MySQL binlog readiness, start/stop ROW CDC streaming, send lag heartbeat, inspect offsets & DLQ |
+| **CDC Replication** | `GET /api/migrations/{id}/cdc/preflight`<br/>`POST /api/migrations/{id}/cdc/start` · `/stop`<br/>`POST /api/migrations/{id}/cdc/heartbeat`<br/>`GET /api/migrations/{id}/cdc/status` · `/dlq`<br/>`POST /api/migrations/{id}/cdc/dlq/replay`<br/>`POST /api/migrations/{id}/cdc/dlq/{entry_id}/discard` | Inspect MySQL binlog readiness, start/stop ROW CDC streaming, send lag heartbeat, inspect offsets, and list, replay or discard dead letters ([details](backend/docs/CDC_CONSISTENCY.md)) |
 | **Data Validation** | `POST /api/migrations/{id}/validation/run`<br/>`GET /api/migrations/{id}/validation/latest`<br/>`GET /api/migrations/{id}/validation/progress` | Trigger 6-level validation job, stream per-table hashing speed, retrieve full JSON/Markdown validation report |
 | **Cutover & Rollback** | `GET /api/migrations/{id}/cutover/readiness`<br/>`POST /api/migrations/{id}/cutover/checklist`<br/>`POST /api/migrations/{id}/cutover/begin` · `/finalize` · `/rollback` | Evaluate 5 automated readiness gates, update operator checklist, execute guarded cutover or rollback |
 | **Benchmarks & TCO** | `GET /api/migrations/{id}/benchmark/report`<br/>`GET /api/migrations/{id}/benchmark/report.md` | Generate live telemetry benchmark, `100 PU → 4,000 PU` scalability projections, and TCO/downtime report |
@@ -367,7 +367,6 @@ The repository root also includes lightweight standalone CLI utilities for direc
 | Script | Purpose |
 | :--- | :--- |
 | [`migration.py`](migration.py) | Standalone FK-ordered bulk loader from MySQL to Cloud Spanner |
-| [`cdc_sync.py`](cdc_sync.py) | Standalone MySQL binlog `ROW` CDC streamer to Cloud Spanner |
 | [`check_mysql_cdc.py`](check_mysql_cdc.py) | MySQL binlog format, GTID, and replication privilege preflight check |
 | [`verify_migration.py`](verify_migration.py) | Standalone row count, aggregate, and integrity verification script |
 | [`schema_spanner.sql`](schema_spanner.sql) | Reference Cloud Spanner GoogleSQL DDL for the 4-table B2B dataset |
@@ -384,10 +383,8 @@ Thales_Migration/
 ├── docs/
 │   └── assets/                               # Sanitized live UI screenshots (01–08) & high-DPI charts
 ├── migration.py                              # Standalone bulk loader CLI
-├── cdc_sync.py                               # Standalone binlog CDC CLI
 ├── check_mysql_cdc.py                        # Standalone MySQL binlog preflight CLI
 ├── verify_migration.py                       # Standalone validation CLI
-├── test_cdc_demo.py                          # Live DML CDC demo harness
 ├── schema_spanner.sql                        # Reference Cloud Spanner GoogleSQL schema
 └── backend/                                  # Production Dockerized Control Plane & Agent Engine
     ├── Dockerfile                            # Multi-stage Python 3.12 non-root container image

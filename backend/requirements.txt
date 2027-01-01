@@ -10,15 +10,20 @@ python-dotenv>=1.0
 SQLAlchemy>=2.0.30,<2.1
 psycopg[binary]>=3.1.19
 
-# Source Database (MySQL + Real-Time Binlog CDC + TLS)
+# Source Database (MySQL + TLS)
 PyMySQL>=1.1.1
-mysql-replication>=1.0.0
 cryptography>=42  # PyMySQL caching_sha2_password & SSL/TLS
 
 # Target Database (Google Cloud Spanner + OAuth / ADC / Service Account Auth)
 google-cloud-spanner>=3.46
 google-auth>=2.29
 google-api-core>=2.19
+
+# Managed CDC for MySQL (Datastream -> Cloud Storage -> Spanner)
+google-cloud-datastream>=1.21
+google-cloud-storage>=3.0
+google-cloud-monitoring>=2.22
+fastavro>=1.9
 
 # Schema Parsing, Rules, CLI Scripts & Timezones
 PyYAML>=6.0

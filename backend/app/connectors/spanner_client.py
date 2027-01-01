@@ -13,7 +13,7 @@ from google.cloud.spanner_v1 import param_types
 
 from app.config import Settings
 from app.connectors import sql_builders as sb
-from app.connectors.base import AggSpec
+from app.connectors.base import VERSION_TABLE, AggSpec, Mutation, RowVersion, VersionedMutation
 
 _PARAM_TYPES = {
     "INT64": param_types.INT64, "STRING": param_types.STRING, "NUMERIC": param_types.NUMERIC,
@@ -21,12 +21,34 @@ _PARAM_TYPES = {
     "DATE": param_types.DATE, "TIMESTAMP": param_types.TIMESTAMP, "JSON": param_types.JSON,
 }
 
+_VERSION_DDL = f"""CREATE TABLE {VERSION_TABLE} (
+  scope STRING(64) NOT NULL,
+  key_hash STRING(64) NOT NULL,
+  table_name STRING(200) NOT NULL,
+  log_seq INT64 NOT NULL,
+  log_pos INT64 NOT NULL,
+  digest STRING(64) NOT NULL,
+  deleted BOOL NOT NULL,
+  updated_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true)
+) PRIMARY KEY (scope, key_hash)"""
+
 _client_lock = threading.Lock()
 _clients: dict[tuple, spanner.Client] = {}
 
 
 def _base_type(spanner_type: str) -> str:
     return spanner_type.split("(")[0].strip().upper()
+
+
+def _group_mutations(mutations: Sequence[Mutation]) -> list[tuple[str, str, tuple[str, ...], list[list[Any]]]]:
+    """Merge consecutive mutations of the same kind, table and columns without changing their order."""
+    groups: list[tuple[str, str, tuple[str, ...], list[list[Any]]]] = []
+    for m in mutations:
+        if groups and groups[-1][:3] == (m.kind, m.table, m.columns):
+            groups[-1][3].append(list(m.values))
+        else:
+            groups.append((m.kind, m.table, m.columns, [list(m.values)]))
+    return groups
 
 
 class SpannerTarget:
@@ -199,14 +221,64 @@ class SpannerTarget:
             batch.delete(table=table, keyset=spanner.KeySet(keys=[list(old_key)]))
             batch.insert_or_update(table=table, columns=columns, values=[list(new_row)])
 
+    def apply_mutations(self, mutations: Sequence[Mutation]) -> None:
+        """Commit ordered upserts and deletes atomically. Neighbouring upserts to one table share a mutation."""
+        if not mutations:
+            return
+        with self.database.batch() as batch:
+            for kind, table, columns, rows in _group_mutations(mutations):
+                if kind == "delete":
+                    batch.delete(table=table, keyset=spanner.KeySet(keys=rows))
+                else:
+                    batch.insert_or_update(table=table, columns=columns, values=rows)
+
+    def ensure_version_table(self) -> None:
+        if VERSION_TABLE not in self.list_tables():
+            self.apply_ddl([_VERSION_DDL])
+
+    def apply_versioned(self, scope: str, changes: Sequence[VersionedMutation]) -> list[str]:
+        """Compare each change with the stored version of its key and write the newer ones, in one transaction."""
+        from app.agents.cdc_versioned_apply import decide
+
+        def work(txn: Any) -> list[str]:
+            keys = [[scope, c.key_hash] for c in changes]
+            stored = {
+                r[0]: RowVersion(int(r[1]), int(r[2]), r[3])
+                for r in txn.read(
+                    VERSION_TABLE, ("key_hash", "log_seq", "log_pos", "digest"), spanner.KeySet(keys=keys)
+                )
+            }
+            decisions = [decide(stored.get(c.key_hash), c.version) for c in changes]
+            newer = [c for c, d in zip(changes, decisions) if d == "apply"]
+            for kind, table, columns, rows in _group_mutations([c.mutation for c in newer]):
+                if kind == "delete":
+                    txn.delete(table, spanner.KeySet(keys=rows))
+                else:
+                    txn.insert_or_update(table, columns, rows)
+            if newer:
+                txn.insert_or_update(
+                    VERSION_TABLE,
+                    ("scope", "key_hash", "table_name", "log_seq", "log_pos", "digest", "deleted", "updated_at"),
+                    [
+                        [
+                            scope, c.key_hash, c.mutation.table, c.version.seq, c.version.pos, c.version.digest,
+                            c.mutation.kind == "delete", spanner.COMMIT_TIMESTAMP,
+                        ]
+                        for c in newer
+                    ],
+                )
+            return decisions
+
+        return self.database.run_in_transaction(work) if changes else []
+
     def fetch_range(
         self, table: str, columns: list[str], pk: list[str], pk_types: list[str],
         after: Sequence[Any] | None = None, until: Sequence[Any] | None = None,
-        lower: Any = None, upper: Any = None,
+        lower: Any = None, upper: Any = None, limit: int | None = None,
     ) -> list[tuple]:
         bases = [_base_type(t) for t in pk_types]
         sql, params = sb.build_range_select(
-            table, columns, pk, named=True, after=after, until=until, lower=lower, upper=upper, pk_types=bases,
+            table, columns, pk, named=True, after=after, until=until, lower=lower, upper=upper, limit=limit, pk_types=bases,
         )
         types = {k: _PARAM_TYPES[v] for k, v in params.type_dict().items() if v in _PARAM_TYPES}
         return [tuple(r) for r in self.execute(sql, params.as_dict(), types)]

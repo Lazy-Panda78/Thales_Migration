@@ -201,6 +201,129 @@ class CdcHeartbeat(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class CdcCheckpoint(Base):
+    """Last source position whose changes are all on the target. Always a transaction boundary."""
+
+    __tablename__ = "cdc_checkpoints"
+
+    migration_id: Mapped[str] = mapped_column(ForeignKey("migrations.id", ondelete="CASCADE"), primary_key=True)
+    log_file: Mapped[str] = mapped_column(String(200))
+    log_pos: Mapped[int] = mapped_column(BigInteger)
+    gtid_set: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class CdcDeadLetter(Base):
+    """A change the target rejected. Stores the key only: replay re-reads the current row from the source."""
+
+    __tablename__ = "cdc_dead_letters"
+
+    id: Mapped[int] = mapped_column(IdInt, primary_key=True, autoincrement=True)
+    migration_id: Mapped[str] = mapped_column(ForeignKey("migrations.id", ondelete="CASCADE"), index=True)
+    table_name: Mapped[str] = mapped_column(String(200))
+    source_op: Mapped[str] = mapped_column(String(10))
+    source_pk: Mapped[Any] = mapped_column(JsonType)
+    key_hash: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending|replayed|superseded|discarded
+    error: Mapped[str] = mapped_column(Text)
+    log_file: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    log_pos: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)  # replay attempts
+    resolved_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CdcStream(Base):
+    """The managed change stream that feeds one migration."""
+
+    __tablename__ = "cdc_streams"
+
+    migration_id: Mapped[str] = mapped_column(ForeignKey("migrations.id", ondelete="CASCADE"), primary_key=True)
+    stream_name: Mapped[str] = mapped_column(String(300))  # projects/.../streams/... or "local-files"
+    prefix: Mapped[str] = mapped_column(String(700))  # where its files are, inside the object store
+    start_file: Mapped[str] = mapped_column(String(200))
+    start_pos: Mapped[int] = mapped_column(BigInteger)
+    server_uuid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tables: Mapped[Any] = mapped_column(JsonType, default=list)  # tables the stream was created with
+    state: Mapped[str] = mapped_column(String(30), default="NOT_STARTED")
+    errors: Mapped[Any] = mapped_column(JsonType, nullable=True)
+    freshness_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unsupported_events: Mapped[int] = mapped_column(BigInteger, default=0)
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CdcFile(Base):
+    """One change file. ``applied`` means every event in it is on the target, parked, or a stored dead letter."""
+
+    __tablename__ = "cdc_files"
+    __table_args__ = (UniqueConstraint("migration_id", "name", "generation"),)
+
+    id: Mapped[int] = mapped_column(IdInt, primary_key=True, autoincrement=True)
+    migration_id: Mapped[str] = mapped_column(ForeignKey("migrations.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(1024))
+    generation: Mapped[str] = mapped_column(String(40), default="")
+    size: Mapped[int] = mapped_column(BigInteger, default=0)
+    table_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="found", index=True)  # found|applied
+    events: Mapped[int] = mapped_column(BigInteger, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)  # when the file was written
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CdcParkedKey(Base):
+    """A key that needs its current source row, for example because its parent has not arrived yet. No row values."""
+
+    __tablename__ = "cdc_parked_keys"
+    __table_args__ = (UniqueConstraint("migration_id", "key_hash"),)
+
+    id: Mapped[int] = mapped_column(IdInt, primary_key=True, autoincrement=True)
+    migration_id: Mapped[str] = mapped_column(ForeignKey("migrations.id", ondelete="CASCADE"), index=True)
+    table_name: Mapped[str] = mapped_column(String(200))
+    source_pk: Mapped[Any] = mapped_column(JsonType)
+    key_hash: Mapped[str] = mapped_column(String(64))
+    source_op: Mapped[str] = mapped_column(String(10))
+    log_file: Mapped[str] = mapped_column(String(200))
+    log_pos: Mapped[int] = mapped_column(BigInteger)
+    reason: Mapped[str] = mapped_column(Text)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class CdcTableBoundary(Base):
+    """Source position before a single table was reloaded. Older events for that table are ignored."""
+
+    __tablename__ = "cdc_table_boundaries"
+
+    migration_id: Mapped[str] = mapped_column(ForeignKey("migrations.id", ondelete="CASCADE"), primary_key=True)
+    table_name: Mapped[str] = mapped_column(String(200), primary_key=True)
+    log_file: Mapped[str] = mapped_column(String(200))
+    log_pos: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CdcIssue(Base):
+    """A problem that replication cannot fix alone. Any open issue blocks cutover."""
+
+    __tablename__ = "cdc_issues"
+
+    id: Mapped[int] = mapped_column(IdInt, primary_key=True, autoincrement=True)
+    migration_id: Mapped[str] = mapped_column(ForeignKey("migrations.id", ondelete="CASCADE"), index=True)
+    table_name: Mapped[str] = mapped_column(String(200))  # "*" for the whole stream
+    kind: Mapped[str] = mapped_column(String(30))  # column_added|schema_changed|row_count|unsupported_events
+    action: Mapped[str] = mapped_column(String(20))  # approve_ddl|reload|investigate
+    detail: Mapped[str] = mapped_column(Text)
+    pauses_table: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(20), default="open", index=True)  # open|resolved
+    resolved_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class ManualCheck(Base):
     """Operator-confirmed checklist items for readiness / cutover / rollback."""
 

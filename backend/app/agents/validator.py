@@ -39,7 +39,13 @@ def _build_agg_specs(columns: list[dict[str, Any]]) -> list[AggSpec]:
         name = c["name"]
         base = c["target_base"]
         specs.append(AggSpec(name, "count"))
-        if base in NUMERIC_BASES:
+        source_kind = str(c.get("data_type") or "").lower()
+        if source_kind == "float":
+            # MySQL sums the stored single-precision values, which differ from the rounded ones that a SELECT returns.
+            specs.extend([AggSpec(name, "min"), AggSpec(name, "max")])
+        elif source_kind == "time" and base in STRING_BASES:
+            continue  # TIME(3) prints 3 decimals on MySQL and is stored with 6; the row hashes compare the value
+        elif base in NUMERIC_BASES:
             specs.extend([AggSpec(name, "sum"), AggSpec(name, "min"), AggSpec(name, "max")])
         elif base in TEMPORAL_BASES:
             specs.extend([AggSpec(name, "min"), AggSpec(name, "max")])

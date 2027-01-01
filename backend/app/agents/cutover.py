@@ -11,6 +11,7 @@ from app.agents.validator import ValidationAgent
 from app.config import get_settings
 from app.connectors.base import SourceAdapter, TargetAdapter
 from app.models import BulkTableProgress, Job, ManualCheck, Migration, utcnow
+from app.services import cdc_managed
 from app.services.cdc_monitor import get_cdc_status
 from app.services.events import audit, latest_artifact, log_event, save_artifact
 
@@ -161,7 +162,10 @@ class CutoverAgent:
         # 4. CDC health & lag (read-only integration)
         cdc = get_cdc_status(session, migration.id)
         cdc_required = bool(migration.options.get("cdc_required_for_cutover", cfg.cdc_required_for_cutover))
+        managed = cdc_managed.is_managed(session, migration.id)
         cdc_ok = bool(cdc["connected"] and cdc["lag_within_threshold"] and cdc["dlq_count"] == 0)
+        if managed:  # the preparation check below replaces it
+            cdc_required = False
         auto_checks.append(
             {
                 "key": "cdc_healthy",
@@ -177,6 +181,20 @@ class CutoverAgent:
         )
         if cdc_required and not cdc_ok:
             blockers.append(f"CDC not ready (status={cdc['status']}, lag={cdc['lag_seconds']}s, dlq={cdc['dlq_count']}).")
+
+        if managed:
+            problem = cdc_managed.preparation_problem(session, migration.id)
+            auto_checks.append(
+                {
+                    "key": "cdc_drained",
+                    "title": "All source changes applied & verified (cutover preparation)",
+                    "passed": problem is None,
+                    "required": True,
+                    "details": problem or "Every captured change is applied and the final validation passed",
+                }
+            )
+            if problem:
+                blockers.append(problem)
 
         # 5. No active conflicting jobs (continuous cdc_sync is expected before cutover)
         active_jobs = list(
@@ -271,6 +289,12 @@ class CutoverAgent:
             raise ValueError(f"Cutover readiness failed: {'; '.join(readiness['blockers'])}")
 
         cfg = get_settings()
+        drained = False
+        if cdc_managed.is_managed(session, migration.id):
+            problem = cdc_managed.preparation_problem(session, migration.id, source)
+            if problem and not force:
+                raise ValueError(problem)
+            drained = problem is None
         ddl_art = latest_artifact(session, migration.id, "ddl")
         if ddl_art is None:
             raise ValueError("Cannot execute cutover without a DDL artifact.")
@@ -290,7 +314,10 @@ class CutoverAgent:
 
         # Final validation against the frozen consistency boundary
         final_validation = None
-        if run_final_validation:
+        if drained:  # the preparation compared the data, and the source has not changed since
+            val_art = latest_artifact(session, migration.id, "validation_report")
+            final_validation = val_art.content if val_art else None
+        elif run_final_validation:
             final_validation = ValidationAgent().run(
                 migration.id,
                 ddl_art.content,
@@ -415,6 +442,7 @@ class CutoverAgent:
                 }
             )
 
+        stream_error = cdc_managed.resume_stream(session, migration)
         source_unfrozen = False
         unfreeze_error = None
         if unfreeze_source:
@@ -431,6 +459,7 @@ class CutoverAgent:
             "reason": reason,
             "source_unfrozen": source_unfrozen,
             "unfreeze_error": unfreeze_error,
+            "stream_resume_error": stream_error,
             "source_read_only_now": source.is_read_only(),
             "target_writes_detected": target_writes_detected,
             "safe_clean_rollback": not target_writes_detected,

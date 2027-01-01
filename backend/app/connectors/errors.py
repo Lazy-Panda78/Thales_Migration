@@ -36,7 +36,50 @@ def is_transient(exc: BaseException) -> bool:
         pass
     if isinstance(exc, (ConnectionError, TimeoutError)):
         return True
+    if _is_http_outage(exc) or _is_state_db_outage(exc):
+        return True
     return getattr(exc, "transient", False) is True
+
+
+def _is_http_outage(exc: BaseException) -> bool:
+    """Cloud Storage uses requests, whose connection errors are not built-in ones."""
+    from google.auth import exceptions as auth_exc
+    from requests import exceptions as http_exc
+
+    return isinstance(
+        exc, (http_exc.ConnectionError, http_exc.Timeout, http_exc.ChunkedEncodingError, auth_exc.TransportError)
+    )
+
+
+def _is_state_db_outage(exc: BaseException) -> bool:
+    from sqlalchemy import exc as sa_exc
+
+    if not isinstance(exc, sa_exc.DBAPIError):
+        return False
+    text = str(exc.orig).lower()
+    return bool(exc.connection_invalidated) or isinstance(exc, sa_exc.InterfaceError) or (
+        isinstance(exc, sa_exc.OperationalError) and any(w in text for w in ("connection", "locked", "terminat", "timeout"))
+    )
+
+
+def is_row_level_error(exc: BaseException) -> bool:
+    """True when the target or a converter rejected the data itself, so other rows can still succeed.
+
+    Anything else that is permanent (missing permission, missing table, a programming error) affects every row and
+    must stop the pipeline instead of sending each row to the dead-letter queue.
+    """
+    try:
+        from google.api_core import exceptions as gexc
+
+        if isinstance(exc, (gexc.InvalidArgument, gexc.FailedPrecondition, gexc.AlreadyExists, gexc.OutOfRange)):
+            return True
+        if isinstance(exc, gexc.NotFound):
+            return "parent row" in str(exc).lower()  # interleaved child without its parent; a missing table is fatal
+        if isinstance(exc, gexc.GoogleAPICallError):
+            return False
+    except ImportError:  # pragma: no cover
+        pass
+    return isinstance(exc, (ValueError, TypeError)) and not is_transient(exc)
 
 
 class TransientError(Exception):

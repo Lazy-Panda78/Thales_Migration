@@ -1,3 +1,4 @@
 -r requirements.txt
 pytest>=8.2
 httpx>=0.27
+mysql-replication>=1.0.0  # integration tests read the binlog in place of Datastream

@@ -16,7 +16,7 @@ import time
 from app.config import get_settings
 from app.db import create_all, session_scope
 from app.models import Job
-from app.orchestration.jobs import claim_next_job, execute_job, reclaim_stale_jobs
+from app.orchestration.jobs import claim_next_job, execute_job, reclaim_stale_jobs, requeue_after_shutdown
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -112,16 +112,23 @@ def run_worker() -> None:
         running_threads = list(bg_threads.values())
     if running_ids:
         log.info("Signalling %d background CDC job(s) to stop cleanly...", len(running_ids))
+        ours: list[str] = []
         try:
             with session_scope() as s:
                 for jid in running_ids:
                     j = s.get(Job, jid)
-                    if j and j.status == "running":
+                    if j and j.status == "running" and not j.stop_requested:
                         j.stop_requested = True
+                        ours.append(jid)
         except Exception as exc:  # noqa: BLE001
             log.error("Failed signalling CDC shutdown: %s", exc)
         for t in running_threads:
             t.join(timeout=10.0)
+        try:
+            with session_scope() as s:
+                log.info("Returned %d CDC job(s) to the queue", requeue_after_shutdown(s, ours))
+        except Exception as exc:  # noqa: BLE001
+            log.error("Could not return CDC jobs to the queue: %s", exc)
 
     log.info("Worker %s stopped cleanly.", worker_id)
 
