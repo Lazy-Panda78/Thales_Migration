@@ -9,6 +9,7 @@ from app.connectors.factory import set_factories
 from app.db import create_all, init_engine
 from app.main import create_app
 from tests.cdc_harness import Harness
+from tests.managed_harness import ManagedHarness
 from tests.fakes import FakeSource, FakeTarget
 
 
@@ -44,3 +45,12 @@ def cdc(env, monkeypatch):
     monkeypatch.setenv("CDC_CHECKPOINT_INTERVAL_SECONDS", "0")
     get_settings.cache_clear()
     return Harness(env)
+
+
+@pytest.fixture()
+def managed(env, monkeypatch, tmp_path):
+    """A migration whose changes arrive as Datastream files in a local folder."""
+    monkeypatch.setenv("CDC_RETRY_BASE_DELAY", "0.001")
+    monkeypatch.setenv("CDC_FULL_LIST_INTERVAL_SECONDS", "0")
+    get_settings.cache_clear()
+    return ManagedHarness(env, tmp_path / "files")

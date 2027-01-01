@@ -9,14 +9,15 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.agents.cdc_agent import check_mysql_cdc_readiness
+from app.agents.cdc_readiness import check_managed_cdc_readiness
 from app.api.deps import get_actor, get_migration_or_404, require_api_key, serialize_job
-from app.connectors.factory import make_source
+from app.connectors.factory import make_cdc_pipeline, make_source, uses_managed_cdc
 from app.db import get_db
-from app.models import CdcDeadLetter, Job, Migration, utcnow
+from app.models import CdcDeadLetter, CdcIssue, CdcStream, Job, Migration, utcnow
 from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job, reclaim_stale_inline_jobs
-from app.services import cdc_store
+from app.services import cdc_ledger, cdc_managed, cdc_store, cdc_stream
 from app.services.cdc_monitor import get_cdc_status, record_heartbeat
-from app.services.events import audit
+from app.services.events import audit, latest_artifact
 
 router = APIRouter(prefix="/api/migrations/{migration_id}/cdc", tags=["cdc"])
 
@@ -30,7 +31,8 @@ class CdcStartRequest(BaseModel):
     dry_run: bool = False
     max_events: int | None = Field(default=None, ge=1)
     checkpoint_file: str | None = None
-    sync: bool = False  # set true for bounded runs / tests (with max_events)
+    until_idle: bool = False  # managed CDC: stop once every available change file is applied
+    sync: bool = False  # set true for bounded runs / tests (with max_events or until_idle)
 
 
 class DeadLetterReplayRequest(BaseModel):
@@ -40,6 +42,10 @@ class DeadLetterReplayRequest(BaseModel):
 
 class DeadLetterDiscardRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=1000)
+
+
+class IssueResolveRequest(BaseModel):
+    note: str = Field(min_length=3, max_length=1000)
 
 
 class CdcHeartbeatRequest(BaseModel):
@@ -70,10 +76,14 @@ def cdc_status(
 @router.get("/readiness")
 def cdc_readiness(
     mig: Migration = Depends(get_migration_or_404),
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Inspect source MySQL binary logging variables and active binlog status."""
     src = make_source({**dict(mig.options or {}), "source_database": mig.source_database})
     try:
+        if uses_managed_cdc(src):
+            ddl = latest_artifact(db, mig.id, "ddl")
+            return check_managed_cdc_readiness(src, ddl.content if ddl else None)
         return check_mysql_cdc_readiness(src)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"MySQL CDC readiness check failed: {exc}") from exc
@@ -234,7 +244,7 @@ def replay_dead_letters(
     conflict = db.scalar(
         select(Job).where(
             Job.migration_id == mig.id,
-            Job.type.in_(["cdc_sync", "cdc_replay_dlq", "bulk_migration", "validate"]),
+            Job.type.in_(["cdc_sync", "cdc_replay_dlq", "bulk_migration", "validate", "cutover_prepare"]),
             Job.status.in_(["queued", "running"]),
         )
     )
@@ -280,3 +290,72 @@ def discard_dead_letter(
     audit(db, mig.id, actor, "cdc_dlq_discarded", {"id": dl.id, "table": dl.table_name, "reason": body.reason})
     db.commit()
     return cdc_store.serialize_dead_letter(dl)
+
+
+# ------------------------------------------------------------------------------ managed stream
+@router.get("/pipeline")
+def cdc_pipeline(mig: Migration = Depends(get_migration_or_404), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """State of the managed stream, its files, parked keys and open issues, as last recorded by the consumer."""
+    return cdc_managed.describe(db, mig.id)
+
+
+@router.post("/stream/{action}", dependencies=[Depends(require_api_key)])
+def control_stream(
+    action: Literal["pause", "resume"],
+    mig: Migration = Depends(get_migration_or_404),
+    db: Session = Depends(get_db),
+    actor: str = Depends(get_actor),
+) -> dict[str, Any]:
+    """Pause or resume the stream. A pause must stay shorter than the source keeps its binlogs."""
+    row = db.get(CdcStream, mig.id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="This migration has no managed change stream.")
+    busy = db.scalar(
+        select(Job.id).where(
+            Job.migration_id == mig.id, Job.type == "cutover_prepare", Job.status.in_(["queued", "running"])
+        )
+    )
+    if busy is not None:
+        raise HTTPException(status_code=409, detail=f"cutover_prepare job {busy} controls the stream right now.")
+    pipeline = make_cdc_pipeline(cdc_managed.migration_options(mig))
+    try:
+        getattr(pipeline.control, action)(row.stream_name)
+        cdc_stream.refresh(db, mig.id, pipeline)
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        raise HTTPException(status_code=502, detail=f"Datastream refused: {type(exc).__name__}: {exc}") from exc
+    audit(db, mig.id, actor, f"cdc_stream_{action}", {"stream": row.stream_name})
+    db.commit()
+    return cdc_managed.describe(db, mig.id)
+
+
+@router.get("/issues")
+def list_issues(
+    mig: Migration = Depends(get_migration_or_404),
+    db: Session = Depends(get_db),
+    status: Literal["open", "resolved", "all"] = "open",
+) -> dict[str, Any]:
+    stmt = select(CdcIssue).where(CdcIssue.migration_id == mig.id)
+    if status != "all":
+        stmt = stmt.where(CdcIssue.status == status)
+    return {"items": [cdc_ledger.serialize_issue(i) for i in db.scalars(stmt.order_by(CdcIssue.id))]}
+
+
+@router.post("/issues/{issue_id}/resolve", dependencies=[Depends(require_api_key)])
+def resolve_issue(
+    issue_id: int,
+    body: IssueResolveRequest,
+    mig: Migration = Depends(get_migration_or_404),
+    db: Session = Depends(get_db),
+    actor: str = Depends(get_actor),
+) -> dict[str, Any]:
+    """Accept responsibility for an issue. A schema issue comes back while the schemas still differ."""
+    issue = db.get(CdcIssue, issue_id)
+    if issue is None or issue.migration_id != mig.id:
+        raise HTTPException(status_code=404, detail=f"Issue {issue_id} not found")
+    if issue.status != "open":
+        raise HTTPException(status_code=409, detail=f"Issue {issue_id} is already resolved.")
+    cdc_ledger.resolve_issue(issue, actor=actor, note=body.note)
+    audit(db, mig.id, actor, "cdc_issue_resolved", {"id": issue.id, "table": issue.table_name, "note": body.note})
+    db.commit()
+    return cdc_ledger.serialize_issue(issue)

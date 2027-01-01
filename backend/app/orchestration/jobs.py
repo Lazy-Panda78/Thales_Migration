@@ -20,11 +20,12 @@ from app.agents.schema_deployer import SchemaDeployerAgent
 from app.agents.schema_discovery import SchemaDiscoveryAgent
 from app.agents.validator import ValidationAgent
 from app.config import get_settings
-from app.connectors.factory import make_source, make_target
+from app.connectors.factory import make_source, make_target, uses_managed_cdc
 from app.db import session_scope
 from app.models import BulkCheckpoint, BulkTableProgress, Job, Migration, utcnow
 from app.orchestration.state_machine import InvalidStateTransition, transition
 from app.schemas.inventory import SchemaInventory
+from app.services import cdc_managed
 from app.services.cdc_monitor import get_cdc_status
 from app.services.events import latest_artifact, log_event, save_artifact
 
@@ -36,6 +37,7 @@ JOB_TYPES = {
     "bulk_migration",
     "cdc_sync",
     "cdc_replay_dlq",
+    "cutover_prepare",
     "validate",
 }
 
@@ -305,11 +307,11 @@ def execute_job(job_id: str) -> dict[str, Any]:
                 job.finished_at = utcnow()
             mig = s.get(Migration, migration_id)
             # Do not corrupt an actively running migration when a duplicate/conflicting job fails precondition
-            # and a failed dead-letter replay leaves its entries pending without affecting the migration itself.
+            # and a failed dead-letter replay or cutover preparation leaves the migration as it was.
             if (
                 mig
                 and mig.state != "COMPLETED"
-                and job_type != "cdc_replay_dlq"
+                and job_type not in ("cdc_replay_dlq", "cutover_prepare")
                 and not isinstance(exc, InvalidStateTransition)
             ):
                 transition(s, mig, "FAILED", actor="worker", reason=f"{job_type}: {exc}", force=True)
@@ -320,6 +322,25 @@ def execute_job(job_id: str) -> dict[str, Any]:
         raise
     finally:
         stop_hb.set()
+
+
+def _replicated_schema(session: Session, migration_id: str) -> dict[str, Any] | None:
+    """The approved schema. A newer draft may describe columns that the target does not have yet."""
+    art = latest_artifact(session, migration_id, "ddl", status="approved") or latest_artifact(session, migration_id, "ddl")
+    return dict(art.content) if art is not None else None
+
+
+def requeue_after_shutdown(session: Session, job_ids: list[str]) -> int:
+    """Hand CDC jobs that this worker stopped for its own shutdown to the next worker."""
+    count = 0
+    for job in session.scalars(select(Job).where(Job.id.in_(job_ids))):
+        if job.status not in ("running", "stopped"):
+            continue
+        if job.status == "stopped":
+            job.status, job.worker_id, job.finished_at, job.attempts = "queued", None, None, 0
+        job.stop_requested = False  # a job still marked as running is reclaimed once its heartbeat is old
+        count += 1
+    return count
 
 
 def _dispatch(
@@ -438,6 +459,11 @@ def _dispatch(
             assert mig is not None
             transition(s, mig, "BULK_MIGRATION_RUNNING", actor=actor, reason="bulk migration started")
 
+        should_stop = lambda: _is_stop_requested(job_id)  # noqa: E731
+        reset = bool(params.get("reset_checkpoints", False))
+        cdc_managed.before_bulk_load(
+            migration_id, mig_options, ddl_content, full_reload=reset and not params.get("tables"), should_stop=should_stop
+        )
         target = make_target(mig_options)
         deferred_applied = 0
         try:
@@ -452,8 +478,9 @@ def _dispatch(
                 fetch_size=params.get("fetch_size"),
                 workers=params.get("workers"),
                 partitions_per_table=params.get("partitions_per_table"),
-                reset_checkpoints=bool(params.get("reset_checkpoints", False)),
-                should_stop=lambda: _is_stop_requested(job_id),
+                reset_checkpoints=reset,
+                remove_extra_rows=bool(params.get("remove_extra_rows", False)),
+                should_stop=should_stop,
             )
             # Two-phase Fast Bulk Mode: automatically build deferred secondary indexes now that rows are loaded
             if not res.get("paused") and has_deferred_indexes:
@@ -521,8 +548,7 @@ def _dispatch(
 
     if job_type == "cdc_replay_dlq":
         with session_scope() as s:
-            ddl_art = latest_artifact(s, migration_id, "ddl")
-            ddl_content = dict(ddl_art.content) if ddl_art is not None else None
+            ddl_content = _replicated_schema(s, migration_id)
         _wait_for_cdc_writers(migration_id, job_id, lambda: _is_stop_requested(job_id))
         src = make_source(mig_options)
         tgt = make_target(mig_options)
@@ -544,16 +570,20 @@ def _dispatch(
     if job_type == "cdc_sync":
         _wait_for_cdc_writers(migration_id, job_id, lambda: _is_stop_requested(job_id))
         with session_scope() as s:
-            ddl_art = latest_artifact(s, migration_id, "ddl")
-            ddl_content = dict(ddl_art.content) if ddl_art is not None else None
+            ddl_content = _replicated_schema(s, migration_id)
             mig = s.get(Migration, migration_id)
             assert mig is not None
             if mig.state not in ("CDC_RUNNING", "CUTOVER_IN_PROGRESS", "COMPLETED"):
-                transition(s, mig, "CDC_RUNNING", actor=actor, reason="CDC binlog replication started")
+                transition(s, mig, "CDC_RUNNING", actor=actor, reason="CDC started")
 
         src = make_source(mig_options)
         tgt = make_target(mig_options)
         try:
+            if uses_managed_cdc(src):
+                return cdc_managed.run_consumer(
+                    migration_id, mig_options, ddl_content, src, tgt, params=params, job_id=job_id,
+                    should_stop=lambda: _is_stop_requested(job_id),
+                )
             res = CDCAgent().run(
                 tgt,
                 src,
@@ -576,6 +606,19 @@ def _dispatch(
 
         with session_scope() as s:
             save_artifact(s, migration_id, "cdc_summary", res, status="final", job_id=job_id)
+        return res
+
+    if job_type == "cutover_prepare":
+        with session_scope() as s:
+            ddl_content = _replicated_schema(s, migration_id)
+        res = cdc_managed.prepare_cutover(
+            migration_id, mig_options, ddl_content, params=params, job_id=job_id,
+            should_stop=lambda: _is_stop_requested(job_id),
+        )
+        with session_scope() as s:
+            mig = s.get(Migration, migration_id)
+            assert mig is not None
+            transition(s, mig, "CUTOVER_READY", actor=actor, reason="all changes applied and validated")
         return res
 
     if job_type == "validate":
@@ -616,7 +659,10 @@ def _dispatch(
             if report["passed"]:
                 cdc = get_cdc_status(s, migration_id)
                 cdc_req = bool(mig_options.get("cdc_required_for_cutover", get_settings().cdc_required_for_cutover))
-                cdc_ok = (not cdc_req) or (cdc["connected"] and cdc["lag_within_threshold"] and cdc["dlq_count"] == 0)
+                if cdc_managed.is_managed(s, migration_id):
+                    cdc_ok = False  # only the cutover preparation can show that nothing is missing
+                else:
+                    cdc_ok = (not cdc_req) or (cdc["connected"] and cdc["lag_within_threshold"] and cdc["dlq_count"] == 0)
                 next_state = "CUTOVER_READY" if cdc_ok else "CDC_RUNNING"
                 transition(s, mig, next_state, actor=actor, reason="validation passed")
             else:

@@ -18,7 +18,7 @@ from app.connectors.errors import retry_call
 from app.connectors.factory import make_source
 from app.db import session_scope
 from app.models import BulkCheckpoint, BulkTableProgress, utcnow
-from app.services import cdc_store
+from app.services import cdc_ledger, cdc_store
 from app.services.events import log_event, record_metric
 
 INT_PK_BASES = {"INT64"}
@@ -88,6 +88,7 @@ class BulkMigrationAgent:
         workers: int | None = None,
         partitions_per_table: int | None = None,
         reset_checkpoints: bool = False,
+        remove_extra_rows: bool = False,
         should_stop: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         cfg = get_settings()
@@ -173,6 +174,21 @@ class BulkMigrationAgent:
             if paused:
                 break
 
+        removed_rows = 0
+        if remove_extra_rows and not paused:
+            for tname in reversed(ordered_tables):  # children before parents
+                removed_rows += self._remove_extra_rows(
+                    tname, table_mappings[tname], source_options, target, should_stop, eff_chunk=min(batch_size, 500)
+                )
+            if should_stop():
+                paused = True
+        if reset_checkpoints and not paused:
+            kinds = {"schema_changed", "column_added"} | ({"row_count"} if remove_extra_rows else set())
+            with session_scope() as s:
+                cdc_ledger.resolve_table_issues(
+                    s, migration_id, ordered_tables, actor="bulk_loader", note="Table was loaded again", kinds=kinds
+                )
+
         elapsed = max(0.001, time.monotonic() - started_wall)
         overall_rps = round(total_copied / elapsed, 2)
         overall_mbps = round((total_bytes / (1024 * 1024)) / elapsed, 3)
@@ -193,6 +209,7 @@ class BulkMigrationAgent:
             "retries": total_retries,
             "rejected_rows": total_rejected,
             "rejected_samples": rejected_samples[:50],
+            "extra_rows_removed": removed_rows,
         }
         log_event(
             migration_id,
@@ -225,6 +242,8 @@ class BulkMigrationAgent:
             )
             if reset_checkpoints:
                 cdc_store.supersede_tables(session, migration_id, ordered_tables, "Table is being reloaded in full")
+                if start_binlog and start_binlog.get("file"):
+                    cdc_ledger.set_table_boundaries(session, migration_id, ordered_tables, start_binlog)
                 for cp in session.scalars(select(BulkCheckpoint).where(BulkCheckpoint.migration_id == migration_id)):
                     if cp.table_name in ordered_tables:
                         session.delete(cp)
@@ -300,6 +319,49 @@ class BulkMigrationAgent:
                 else:
                     session.add(BulkCheckpoint(migration_id=migration_id, table_name=tname, partition_id=0, status="pending"))
         return boundary
+
+    def _remove_extra_rows(
+        self, table: str, mapping: dict[str, Any], source_options: dict[str, Any], target: TargetAdapter,
+        should_stop: Callable[[], bool], *, eff_chunk: int,
+    ) -> int:
+        """Delete target rows whose key no longer exists in the source, which is what TRUNCATE leaves behind.
+
+        CDC is stopped meanwhile. A row inserted into the source after its key was checked is written again by its own
+        change event, which is newer than the table's boundary.
+        """
+        if mapping.get("synthetic_pk"):
+            raise ValueError(f"Extra rows of {table} cannot be found because the table has no primary key.")
+        by_name = {c["name"]: c for c in mapping["columns"]}
+        pk = list(mapping["primary_key"])
+        convert = [make_converter(by_name[p]["conversion"], nullable=False, column=f"{table}.{p}") for p in pk]
+        types = [by_name[p]["target_base"] for p in pk]
+        string_pk = [t in STRING_PK_BASES for t in types]
+        removed = 0
+        cursor: tuple[Any, ...] | None = None  # last key read, as the source and as the target write it
+        start: tuple[Any, ...] | None = None
+        source = make_source(source_options)
+        try:
+            while not should_stop():
+                rows = source.fetch_chunk(
+                    table, pk, pk, after=cursor, limit=eff_chunk, binary_order=True, string_pk=string_pk
+                )
+                present = {tuple(fn(v) for fn, v in zip(convert, r)) for r in rows}
+                until = tuple(fn(v) for fn, v in zip(convert, rows[-1])) if rows else None
+                while not should_stop():  # target keys in (start, until]; after the last source row there is no end
+                    keys = [tuple(k) for k in target.fetch_range(table, pk, pk, types, after=start, until=until, limit=eff_chunk)]
+                    extra = [list(k) for k in keys if k not in present]
+                    if extra:
+                        target.delete_keys(table, extra)
+                        removed += len(extra)
+                    if len(keys) < eff_chunk:
+                        break
+                    start = keys[-1]
+                if not rows:
+                    break
+                cursor, start = tuple(rows[-1]), until
+        finally:
+            source.close()
+        return removed
 
     # ------------------------------------------------------------------ table & partition execution
     def _migrate_table(

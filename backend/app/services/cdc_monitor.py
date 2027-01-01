@@ -173,7 +173,8 @@ def get_cdc_status(session: Session, migration_id: str, history_limit: int = 30)
 
     age = max(0.0, (now - _as_utc(latest.created_at)).total_seconds())  # type: ignore[operator]
     stale = age > cfg.cdc_heartbeat_stale_seconds
-    lag_ok = latest.lag_seconds is not None and latest.lag_seconds <= cfg.cdc_max_lag_seconds
+    max_lag = cfg.cdc_managed_max_lag_seconds if latest.connector == "datastream" else cfg.cdc_max_lag_seconds
+    lag_ok = latest.lag_seconds is not None and latest.lag_seconds <= max_lag
 
     return {
         "source": "heartbeat_api",
@@ -188,7 +189,7 @@ def get_cdc_status(session: Session, migration_id: str, history_limit: int = 30)
         "last_event_at": _as_utc(latest.last_event_at).isoformat() if latest.last_event_at else None,
         "lag_seconds": latest.lag_seconds,
         "lag_within_threshold": lag_ok,
-        "max_lag_threshold_seconds": cfg.cdc_max_lag_seconds,
+        "max_lag_threshold_seconds": max_lag,
         "events_applied": latest.events_applied,
         "events_per_sec": latest.events_per_sec,
         "errors": latest.errors,

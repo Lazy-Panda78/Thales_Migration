@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from app.agents.ddl_transformer import quote_ident
 from app.config import get_settings
 from app.connectors.base import TargetAdapter
 
@@ -40,13 +41,16 @@ class SchemaDeployerAgent:
             else:
                 to_apply.append(stmt)
 
+        to_apply.extend(self._new_columns(target, ddl_artifact, existing_tables))
+
         applied: list[dict[str, Any]] = []
         if not dry_run and to_apply:
             # Apply tables first, then indexes, in a single Spanner DDL batch (faster and atomic in Spanner)
             table_sqls = [s["sql"] for s in to_apply if s["kind"] == "table"]
+            column_sqls = [s["sql"] for s in to_apply if s["kind"] == "column"]
             index_sqls = [s["sql"] for s in to_apply if s["kind"] == "index"]
-            other_sqls = [s["sql"] for s in to_apply if s["kind"] not in ("table", "index")]
-            ordered = table_sqls + index_sqls + other_sqls
+            other_sqls = [s["sql"] for s in to_apply if s["kind"] not in ("table", "column", "index")]
+            ordered = table_sqls + column_sqls + index_sqls + other_sqls
             target.apply_ddl(ordered, timeout=timeout)
             applied = [{"kind": s["kind"], "name": s["name"]} for s in to_apply]
 
@@ -70,3 +74,25 @@ class SchemaDeployerAgent:
             "missing_tables": missing,
             "verified": len(missing) == 0 if not dry_run else True,
         }
+
+    @staticmethod
+    def _new_columns(
+        target: TargetAdapter, ddl_artifact: dict[str, Any], existing_tables: set[str]
+    ) -> list[dict[str, Any]]:
+        """Columns that were approved after their table was created. Only nullable ones, because rows already exist."""
+        out: list[dict[str, Any]] = []
+        live = {t.lower(): {c.lower() for c in cols} for t, cols in target.list_columns().items()}
+        for table, mapping in (ddl_artifact.get("table_mappings") or {}).items():
+            if table.lower() not in existing_tables or table.lower() not in live:
+                continue
+            for col in mapping["columns"]:
+                if col["name"].lower() in live[table.lower()] or col.get("is_generated"):
+                    continue
+                if not col["nullable"]:
+                    raise ValueError(
+                        f"Column {table}.{col['name']} is NOT NULL and cannot be added to a table that has rows. "
+                        "Drop the target table and load it again."
+                    )
+                sql = f"ALTER TABLE {quote_ident(table)} ADD COLUMN {quote_ident(col['name'])} {col['target_type']}"
+                out.append({"kind": "column", "name": f"{table}.{col['name']}", "sql": sql})
+        return out
