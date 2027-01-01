@@ -1,5 +1,9 @@
 # Crash-consistent CDC
 
+> MySQL now uses Datastream, see [MANAGED_CDC.md](MANAGED_CDC.md). This document explains the transaction applier, outage
+> handling and dead letters, which both paths share, and the checkpoints that the polling reader for the other engines
+> still uses. The parts about reading the MySQL binlog describe the removed reader.
+
 How change data capture (CDC) from MySQL to Cloud Spanner keeps every committed change across a stop, crash or outage,
 and how to repair rows the target rejects.
 
@@ -133,4 +137,3 @@ The emulator is not a performance reference. Real Spanner has network latency pe
 - A JSON column holding the literal `null` arrives as SQL NULL, because the binlog library does not distinguish them.
 - Tables without a primary key cannot be replicated by CDC. Their changes become dead letters.
 - Non-MySQL sources still use snapshot comparison. They share the applier and dead letters, but not binlog positions.
-- `scripts/cdc_sync.py` has no state database, so it keeps dead letters in memory only.

@@ -1,15 +1,8 @@
-"""Real-time Change Data Capture (CDC) Agent: MySQL 8.0 binlog -> Cloud Spanner.
+"""Change capture for sources without a managed service: PostgreSQL, SQL Server, Oracle and SQLite.
 
-Integrated from the CDC team's `cdc_sync.py` & `check_mysql_cdc.py` (Thales_Migration) into the
-control-plane agent architecture:
-- Uses `mysql-replication` (`pymysqlreplication.BinLogStreamReader`) to stream ROW-based MySQL
-  binlog INSERT / UPDATE / DELETE events idempotently into Cloud Spanner.
-- Dynamically resolves table columns, primary keys, and value converters from the migration's
-  generated DDL artifact (`table_mappings`), with fallback to the 4-table B2B schema
-  (`features`, `customers`, `products`, `orders`).
-- Handles `binlog_row_metadata=MINIMAL` (`UNKNOWN_COL{i}` normalization) and PK-change UPDATEs.
-- Applies whole source transactions in order and checkpoints only at transaction boundaries, so a stop, crash or
-  outage at any moment resumes without losing a change (see `cdc_transactions.py` and `docs/CDC_CONSISTENCY.md`).
+The source tables are polled and compared by primary key. Changes are applied in whole transactions and the checkpoint
+moves only at transaction boundaries (see `cdc_transactions.py`). MySQL uses Datastream instead: `cdc_consumer.py` and
+`docs/MANAGED_CDC.md`. Table specs, row planning and the readiness check of MySQL's binlog settings are shared.
 """
 from __future__ import annotations
 
@@ -23,10 +16,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from app.agents.cdc_binlog_values import COLUMN_INFO_SQL, complete_metadata, load_columns, normalize_values
 from app.agents.cdc_transactions import (
     BinlogPosition,
-    BinlogTransactionTracker,
     CdcConsistencyError,
     CdcStopRequested,
     CdcTargetUnavailable,
@@ -44,6 +35,11 @@ from app.models import CdcDeadLetter
 from app.services import cdc_store
 from app.services.cdc_monitor import record_heartbeat
 from app.services.events import log_event
+
+NOT_CONFIGURED = (
+    "CDC for MySQL needs Datastream, which is not configured. Set DATASTREAM_LOCATION, DATASTREAM_SOURCE_PROFILE, "
+    "DATASTREAM_DESTINATION_PROFILE and CDC_BUCKET (docs/MANAGED_CDC.md)."
+)
 
 # Fallback schema definitions from Thales_Migration/cdc_sync.py (used when no DDL artifact exists)
 DEFAULT_B2B_TABLE_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -372,157 +368,6 @@ def save_checkpoint_file(
 # ------------------------------------------------------------------------------ binlog stream wrapper
 _TRANSACTION_PAYLOAD_EVENT = 0x28
 _MARIADB_STANDALONE = 0x01
-
-
-class _PyMySqlBinlogStream:
-    """Wraps pymysqlreplication.BinLogStreamReader and yields CdcRowChange objects."""
-
-    def __init__(
-        self,
-        *,
-        host: str,
-        port: int,
-        user: str,
-        password: str,
-        database: str,
-        server_id: int,
-        log_file: str,
-        log_pos: int,
-        tables: list[str],
-        ssl_ca: str | None = None,
-        ssl_enabled: bool = False,
-        heartbeat_seconds: float = 2.0,
-    ):
-        import ssl as _ssl
-
-        import pymysql
-        from pymysqlreplication import BinLogStreamReader
-        from pymysqlreplication.event import (
-            HeartbeatLogEvent,
-            MariadbGtidEvent,
-            NotImplementedEvent,
-            QueryEvent,
-            RotateEvent,
-            XAPrepareEvent,
-            XidEvent,
-        )
-        from pymysqlreplication.row_event import (
-            DeleteRowsEvent,
-            PartialUpdateRowsEvent,
-            UpdateRowsEvent,
-            WriteRowsEvent,
-        )
-
-        self._row_ops = {WriteRowsEvent: "INSERT", UpdateRowsEvent: "UPDATE", DeleteRowsEvent: "DELETE"}
-        self._hb_cls = HeartbeatLogEvent
-        self._mariadb_gtid_cls = MariadbGtidEvent
-        self._unknown_cls = NotImplementedEvent
-        self._partial_cls = PartialUpdateRowsEvent
-        self._query_cls = QueryEvent
-        self._rotate_cls = RotateEvent
-        self._xa_prepare_cls = XAPrepareEvent
-        self._xid_cls = XidEvent
-        self._tracker = BinlogTransactionTracker()
-
-        conn_settings: dict[str, Any] = {
-            "host": host,
-            "port": port,
-            "user": user,
-            "passwd": password,
-        }
-        if ssl_ca:
-            conn_settings["ssl"] = {"ca": ssl_ca}
-        elif ssl_enabled:
-            ctx = _ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = _ssl.CERT_NONE
-            conn_settings["ssl"] = ctx
-        ctl_settings = {**conn_settings, "database": database}
-
-        conn = pymysql.connect(**ctl_settings, charset="utf8mb4", connect_timeout=10)
-        try:
-            with conn.cursor() as cur:
-                cur.execute(COLUMN_INFO_SQL, (database,))
-                self._columns = load_columns(cur.fetchall())
-        finally:
-            conn.close()
-
-        self._reader = BinLogStreamReader(
-            connection_settings=conn_settings,
-            ctl_connection_settings=ctl_settings,
-            server_id=server_id,
-            blocking=True,
-            resume_stream=True,
-            log_file=log_file,
-            log_pos=log_pos,
-            only_schemas=[database],
-            only_tables=tables,
-            only_events=[
-                WriteRowsEvent, UpdateRowsEvent, DeleteRowsEvent, PartialUpdateRowsEvent, HeartbeatLogEvent,
-                QueryEvent, XidEvent, XAPrepareEvent, RotateEvent, MariadbGtidEvent, NotImplementedEvent,
-            ],
-            filter_non_implemented_events=False,
-            slave_heartbeat=max(1, int(heartbeat_seconds)),
-            skip_to_timestamp=None,
-        )
-
-    def __iter__(self):
-        for event in self._reader:
-            lf, lp = self._reader.log_file, self._reader.log_pos
-            ts = float(event.timestamp) if getattr(event, "timestamp", None) else None
-            row_op = self._row_ops.get(type(event))
-            if row_op is not None:
-                self._tracker.on_rows()
-                yield CdcRowChange(
-                    op=row_op, table=event.table, rows=self._decode(event), log_file=lf, log_pos=lp, timestamp=ts,
-                    tx_end=False,
-                )
-            elif isinstance(event, self._hb_cls):
-                yield CdcRowChange(op="HEARTBEAT", timestamp=time.time())
-            elif self._on_control_event(event):
-                yield CdcRowChange(op="COMMIT", log_file=lf, log_pos=lp, timestamp=ts)
-
-    def _decode(self, event: Any) -> list[dict[str, Any]]:
-        known = self._columns.get(event.table)
-        if known is None:
-            raise CdcConsistencyError(f"Table '{event.table}' no longer exists on the source.")
-        complete_metadata(event.table, event.columns, known)
-        rows = list(event.rows)  # decoded lazily, so the metadata above applies
-        for row in rows:
-            for image in ("", "before_", "after_"):
-                if f"{image}values" in row:
-                    normalize_values(row[f"{image}values"], row.get(f"{image}none_sources") or {}, known)
-        return rows
-
-    def _on_control_event(self, event: Any) -> bool:
-        """Update transaction state. Returns True when the reader now stands on a safe checkpoint."""
-        if isinstance(event, self._xid_cls):
-            return self._tracker.on_commit()
-        if isinstance(event, self._query_cls):
-            return self._tracker.on_query(event.query)
-        if isinstance(event, self._rotate_cls):
-            return self._tracker.on_rotate(artificial=not event.timestamp)
-        if isinstance(event, self._xa_prepare_cls):
-            return self._tracker.on_xa_prepare()
-        if isinstance(event, self._mariadb_gtid_cls):
-            if not event.flags & _MARIADB_STANDALONE:
-                self._tracker.on_begin()
-            return False
-        if isinstance(event, self._partial_cls):
-            raise CdcConsistencyError(
-                "MySQL sent a partial JSON update, which cannot be applied. Clear binlog_row_value_options."
-            )
-        if isinstance(event, self._unknown_cls) and event.event_type == _TRANSACTION_PAYLOAD_EVENT:
-            raise CdcConsistencyError(
-                "MySQL sent a compressed transaction, which cannot be decoded. Set binlog_transaction_compression=OFF."
-            )
-        return False
-
-    def close(self) -> None:
-        try:
-            self._reader.close()
-        except Exception:  # noqa: BLE001
-            pass
 
 
 class _PollingSnapshotCdcStream:
@@ -1236,21 +1081,7 @@ class CDCAgent:
                 poll_interval=min(2.0, cfg.cdc_heartbeat_interval_seconds),
                 should_stop=should_stop,
             )
-        ssl_ca = getattr(source, "ssl_ca", cfg.mysql_ssl_ca)
-        return _PyMySqlBinlogStream(
-            host=getattr(source, "host", cfg.mysql_host),
-            port=int(getattr(source, "port", cfg.mysql_port)),
-            user=getattr(source, "user", cfg.mysql_user),
-            password=getattr(source, "_password", cfg.mysql_password.get_secret_value()),
-            database=source.database,
-            server_id=server_id,
-            log_file=log_file,
-            log_pos=log_pos,
-            tables=list(specs.keys()),
-            ssl_ca=ssl_ca,
-            ssl_enabled=bool(getattr(source, "ssl_enabled", False) or ssl_ca),
-            heartbeat_seconds=min(2.0, cfg.cdc_heartbeat_interval_seconds),
-        )
+        raise CdcConsistencyError(NOT_CONFIGURED)
 
 
 # ------------------------------------------------------------------------------ row planning

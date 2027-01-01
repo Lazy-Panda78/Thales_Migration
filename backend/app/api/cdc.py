@@ -8,10 +8,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.agents.cdc_agent import check_mysql_cdc_readiness
+from app.agents.cdc_agent import NOT_CONFIGURED, check_mysql_cdc_readiness
 from app.agents.cdc_readiness import check_managed_cdc_readiness
 from app.api.deps import get_actor, get_migration_or_404, require_api_key, serialize_job
-from app.connectors.factory import make_cdc_pipeline, make_source, uses_managed_cdc
+from app.connectors.factory import can_replicate, make_cdc_pipeline, make_source, uses_managed_cdc
 from app.db import get_db
 from app.models import CdcDeadLetter, CdcIssue, CdcStream, Job, Migration, utcnow
 from app.orchestration.jobs import dispatch_if_inline, enqueue_job, execute_job, reclaim_stale_inline_jobs
@@ -140,6 +140,13 @@ def start_cdc(
                 detail=f"Cannot start CDC while bulk_migration job {conflict.id} is {conflict.status}; CDC will auto-start upon completion.",
             )
         raise HTTPException(status_code=409, detail=f"{conflict.type} job {conflict.id} is already {conflict.status}.")
+
+    source = make_source(cdc_managed.migration_options(mig))
+    try:
+        if not can_replicate(source):
+            raise HTTPException(status_code=409, detail=NOT_CONFIGURED)
+    finally:
+        source.close()
 
     params = req.model_dump(exclude={"sync"}, exclude_none=True)
     job = enqueue_job(db, mig.id, "cdc_sync", params=params, requested_by=actor)

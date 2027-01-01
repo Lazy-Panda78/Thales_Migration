@@ -15,7 +15,7 @@ Deterministic, rule-based, agent-orchestrated FastAPI backend + live web dashboa
 | **4. Data Validation Agent** | `app/agents/validator.py` | 6-level validation: schema, row counts, **aggregates (`SUM`/`MIN`/`MAX`/`COUNT`/ENUM `GROUP BY`)**, **chunked canonical SHA-256 + XOR/SUM64 hashes**, boundary+random samples, and FK orphan checks |
 | **5. Migration Dashboard & Realtime** | `app/static/` (`index.html`, `app.js`, `control.js`, `style.css`, `motion.js`, `icons.js`, `neon-realtime.bundle.js`), `app/api/realtime.py` | Integrated 8-page live dashboard at `/` with expandable 11-stage control plane, interactive MySQL/Spanner connection cards (5 auth modes + Google OAuth loopback), **Neon Realtime Live SQL WebSocket** (server-sealed Compact JWE + automatic SSE fallback), keyboard `/` search, Benchmarks/TCO modal, and live CDC/Validation/Cutover panels |
 | **6. Cutover & Recovery Agent** | `app/agents/cutover.py` | Automated readiness gates, interactive operator checklist, source freeze + final validation, and reconciliation-based rollback |
-| **7. Real-Time CDC Agent** | `app/agents/cdc_agent.py`, `app/api/cdc.py`, `app/services/cdc_monitor.py` | Integrated MySQL 8.0 ROW binlog → Cloud Spanner CDC (`mysql-replication`): `INSERT`/`UPDATE`/PK-change/`DELETE`, `UNKNOWN_COL` normalization, retries, DLQ isolation, DB + JSON checkpointing, and MySQL binlog readiness inspection |
+| **7. Real-Time CDC** | `app/agents/cdc_consumer.py`, `app/services/cdc_stream.py`, `app/services/cdc_barrier.py`, `app/agents/cdc_agent.py`, `app/api/cdc.py` | MySQL through Google Cloud Datastream with versioned, order-independent writes, dead letters and a cutover drain ([docs/MANAGED_CDC.md](docs/MANAGED_CDC.md)); other engines through polling comparison |
 | **Orchestrator & Worker** | `app/orchestration/`, `app/worker.py` | Durable state machine + PostgreSQL `FOR UPDATE SKIP LOCKED` job queue with non-blocking CDC worker threads and stale-worker recovery |
 
 ## Quick Start with Docker (Recommended)
@@ -78,24 +78,22 @@ Infrastructure: `deploy/managed_cdc` (Terraform).
 - `GET /api/migrations/{id}/cdc/issues`, `POST /cdc/issues/{issue_id}/resolve`
 - `POST /api/migrations/{id}/cutover/prepare`: apply everything, pause the stream and compare all rows before the cutover
 
-## Running Real-Time CDC (Integrated & Standalone CLI)
+## Controlling CDC
 
 ### Option A: Directly from the Dashboard / API
 - `GET /api/migrations/{id}/cdc/readiness` — inspect MySQL binlog variables & active binlog position
-- `POST /api/migrations/{id}/cdc/start` — start continuous CDC (auto-resumes from DB checkpoint, file checkpoint, or bulk start binlog boundary)
+- `POST /api/migrations/{id}/cdc/start` — start or resume continuous CDC
 - `GET /api/migrations/{id}/cdc/status` — live lag, throughput, DLQ & per-table counters
 - `POST /api/migrations/{id}/cdc/stop` — graceful stop with checkpoint flush
 - `GET /api/migrations/{id}/cdc/dlq` — rows the target rejected (key and error only)
 - `POST /api/migrations/{id}/cdc/dlq/replay` — repair rejected rows from the current source data (stop CDC first)
 - `POST /api/migrations/{id}/cdc/dlq/{entry_id}/discard` — accept a difference, with an audited reason
 
-Checkpoints, outage handling, dead letters, settings and limitations are described in [docs/CDC_CONSISTENCY.md](docs/CDC_CONSISTENCY.md).
+How sources other than MySQL are read and checkpointed is described in [docs/CDC_CONSISTENCY.md](docs/CDC_CONSISTENCY.md).
 
-### Option B: Standalone CLI Scripts (`backend/scripts/`)
+### Option B: Preflight script (`backend/scripts/`)
 ```bash
 python scripts/check_mysql_cdc.py
-python scripts/cdc_sync.py --from-current --api-url http://localhost:8000 --migration-id <MIGRATION_ID>
-python scripts/test_cdc_demo.py
 ```
 
 ## Running Tests Locally

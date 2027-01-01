@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agents.bulk_loader import BulkMigrationAgent
-from app.agents.cdc_agent import CDCAgent
+from app.agents.cdc_agent import NOT_CONFIGURED, CDCAgent
 from app.agents.cdc_replay import DeadLetterReplayAgent
 from app.agents.compatibility import CompatibilityAgent
 from app.agents.ddl_transformer import DDLTransformerAgent
@@ -461,7 +461,7 @@ def _dispatch(
 
         should_stop = lambda: _is_stop_requested(job_id)  # noqa: E731
         reset = bool(params.get("reset_checkpoints", False))
-        cdc_managed.before_bulk_load(
+        replicable = cdc_managed.before_bulk_load(
             migration_id, mig_options, ddl_content, full_reload=reset and not params.get("tables"), should_stop=should_stop
         )
         target = make_target(mig_options)
@@ -515,7 +515,12 @@ def _dispatch(
                 transition(s, mig, "PAUSED", actor=actor, reason="bulk migration paused at checkpoint")
             else:
                 transition(s, mig, "BULK_MIGRATION_COMPLETE", actor=actor, reason=f"{res['rows_copied_this_run']} rows")
-                if params.get("auto_cdc"):
+                if params.get("auto_cdc") and not replicable:
+                    log_event(
+                        migration_id, "WARNING", "orchestrator", f"CDC was not started. {NOT_CONFIGURED}",
+                        job_id=job_id, session=s,
+                    )
+                elif params.get("auto_cdc"):
                     existing_cdc = s.scalar(
                         select(Job).where(
                             Job.migration_id == migration_id,

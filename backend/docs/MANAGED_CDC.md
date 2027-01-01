@@ -10,7 +10,8 @@ MySQL binlog --> Datastream --> Cloud Storage (Avro files) --> consumer in the w
 The bulk loader still copies existing rows. Datastream only delivers changes. PostgreSQL, SQL Server, Oracle and SQLite
 keep the polling comparison in `cdc_agent.py`.
 
-Without the Datastream settings below, MySQL uses the older binlog reader (`docs/CDC_CONSISTENCY.md`).
+MySQL has no other CDC path: without the Datastream settings below, bulk load and validation work and starting CDC
+returns a clear error. The offline demo therefore has no MySQL CDC, unless `CDC_LOCAL_FILES_DIR` provides change files.
 
 ## Who guarantees what
 

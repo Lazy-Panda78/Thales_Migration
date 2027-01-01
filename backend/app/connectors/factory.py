@@ -96,6 +96,11 @@ def uses_managed_cdc(source: Any) -> bool:
     return str(getattr(source, "engine", "mysql") or "mysql").lower() in ("mysql", "mariadb") and managed_cdc_configured()
 
 
+def can_replicate(source: Any) -> bool:
+    engine = str(getattr(source, "engine", "mysql") or "mysql").lower()
+    return engine not in ("mysql", "mariadb") or managed_cdc_configured() or _cdc_stream_factory is not None
+
+
 _pipeline_factory: PipelineFactory = _default_pipeline
 _source_factory: SourceFactory = _default_source
 _target_factory: TargetFactory = _default_target

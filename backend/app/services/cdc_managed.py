@@ -10,7 +10,7 @@ from app.agents.cdc_agent import build_table_specs
 from app.agents.cdc_transactions import CdcStopRequested
 from app.config import get_settings
 from app.connectors.base import SourceAdapter, TargetAdapter
-from app.connectors.factory import make_cdc_pipeline, make_source, make_target, uses_managed_cdc
+from app.connectors.factory import can_replicate, make_cdc_pipeline, make_source, make_target, uses_managed_cdc
 from app.db import session_scope
 from app.models import CdcStream, Migration
 from app.services import cdc_ledger, cdc_stream
@@ -41,8 +41,11 @@ def _stream_tables(ddl_artifact: dict[str, Any]) -> list[str]:
 def before_bulk_load(
     migration_id: str, options: dict[str, Any], ddl_artifact: dict[str, Any], *, full_reload: bool,
     should_stop: Callable[[], bool],
-) -> None:
-    """Start the stream before the first row is copied, so no change falls between the copy and the stream."""
+) -> bool:
+    """Start the stream before the first row is copied, so no change falls between the copy and the stream.
+
+    Returns False when changes of this source cannot be replicated with the current settings.
+    """
     source = make_source(options)
     try:
         if uses_managed_cdc(source):
@@ -50,6 +53,7 @@ def before_bulk_load(
                 migration_id, source, make_cdc_pipeline(options), _stream_tables(ddl_artifact),
                 restart=full_reload, should_stop=should_stop,
             )
+        return can_replicate(source)
     finally:
         source.close()
 
