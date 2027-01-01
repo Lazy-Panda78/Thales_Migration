@@ -233,8 +233,10 @@ class TransactionApplier:
         out.applied.extend(units)
 
     # ------------------------------------------------------------------ outage handling
+    def _write(self, units: list[RowUnit]) -> None:
+        self._target.apply_mutations([u.mutation for u in units if u.mutation is not None])
+
     def _commit(self, units: list[RowUnit]) -> None:
-        mutations = [u.mutation for u in units if u.mutation is not None]
         outage_started: float | None = None
         rounds = 0
         while True:
@@ -242,7 +244,7 @@ class TransactionApplier:
                 raise CdcStopRequested()
             try:
                 retry_call(
-                    lambda: self._target.apply_mutations(mutations),
+                    lambda: self._write(units),
                     max_retries=self._max_retries,
                     base_delay=self._base_delay,
                     on_retry=self._on_retry,

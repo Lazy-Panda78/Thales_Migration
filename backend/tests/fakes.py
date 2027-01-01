@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Sequence
 
-from app.connectors.base import ROW_COUNT_KEY, AggSpec, Mutation
+from app.connectors.base import ROW_COUNT_KEY, AggSpec, Mutation, RowVersion, VersionedMutation
 from app.connectors.errors import TransientError
 
 
@@ -252,6 +252,7 @@ class FakeTarget:
         self.transient_failures_remaining: int = 0
         self.commits: int = 0
         self.commit_hook: Any = None
+        self.versions: dict[tuple[str, str], RowVersion] = {}
 
     def ping(self) -> dict[str, Any]:
         return {"ok": True, "instance": "test-spanner-instance", "database": "thales", "tables": len(self.tables)}
@@ -349,17 +350,31 @@ class FakeTarget:
                 rec = dict(zip(m.columns, m.values))
                 store[tuple(rec[c] for c in self.pks[m.table])] = rec
 
+    def ensure_version_table(self) -> None:
+        return None
+
+    def apply_versioned(self, scope: str, changes: Sequence[VersionedMutation]) -> list[str]:
+        from app.agents.cdc_versioned_apply import decide
+
+        decisions = [decide(self.versions.get((scope, c.key_hash)), c.version) for c in changes]
+        newer = [c for c, d in zip(changes, decisions) if d == "apply"]
+        self.apply_mutations([c.mutation for c in newer])
+        self.versions.update({(scope, c.key_hash): c.version for c in newer})
+        return decisions
+
     def count(self, table: str) -> int:
         return len(self.tables.get(table, {}))
 
     def fetch_range(
         self, table: str, columns: list[str], pk: list[str], pk_types: list[str],
         after: Sequence[Any] | None = None, until: Sequence[Any] | None = None,
-        lower: Any = None, upper: Any = None,
+        lower: Any = None, upper: Any = None, limit: int | None = None,
     ) -> list[tuple]:
         recs = sorted(self.tables[table].values(), key=lambda r: tuple(r[c] for c in pk))
-        out = []
+        out: list[tuple] = []
         for r in recs:
+            if limit is not None and len(out) == limit:
+                break
             k = [r[c] for c in pk]
             if lower is not None and k[0] < lower:
                 continue
