@@ -494,6 +494,40 @@ function renderLagSparkline(history) {
   </div>`
 }
 
+function managedCdcPanel() {
+  const p = appState.cdcPipeline
+  if (!p?.managed) return ''
+  const st = p.stream
+  const issues = p.issues.map(i => `<div class="banner-err">
+    <b>${esc(i.table === '*' ? 'All tables' : i.table)}: ${esc(i.kind.replaceAll('_', ' '))}</b>${i.pauses_table ? ' · table paused' : ''}<br>
+    ${esc(i.detail)}<br>
+    <b>Next step:</b> ${esc({
+      approve_ddl: 'Discover the schema again, approve and deploy the DDL, then restart CDC.',
+      reload: 'Reload this table with reset_checkpoints (see docs/MANAGED_CDC.md).',
+      investigate: 'Read the stream log, reload the affected tables, then resolve the issue.',
+    }[i.action] || i.action)}
+  </div>`).join('')
+  return `<section class="stack">
+    <div class="flex">
+      <div>
+        <h2>Datastream Change Stream ${badge(st.state)}</h2>
+        <p class="sub"><code>${esc(st.name.split('/').pop())}</code> · from ${esc(st.start.file)}:${esc(st.start.position)}</p>
+      </div>
+      <div class="actions">
+        ${st.state === 'RUNNING' ? btn('cdcStreamPause', 'Pause Stream', 'pause', 'outline') : btn('cdcStreamResume', 'Resume Stream', 'refresh', 'outline')}
+      </div>
+    </div>
+    <div class="kv-grid">
+      <div class="kv-card"><small>Files Applied</small><strong>${fmt(p.files.applied)}</strong><span>Change files from the bucket</span></div>
+      <div class="kv-card"><small>Files Waiting</small><strong>${fmt(p.files.waiting)}</strong><span>${fmt(p.files.waiting_bytes)} bytes</span></div>
+      <div class="kv-card"><small>Parked Keys</small><strong>${fmt(p.parked_keys)}</strong><span>Waiting for a related change</span></div>
+      <div class="kv-card"><small>Stream Freshness</small><strong>${st.freshness_seconds != null ? Number(st.freshness_seconds).toFixed(0) + 's' : '—'}</strong><span>${st.unsupported_events ? `${fmt(st.unsupported_events)} events discarded` : 'Reported by Datastream'}</span></div>
+    </div>
+    ${st.errors.map(e => `<div class="banner-err"><b>${esc(e.reason)}</b> ${esc(e.message)}</div>`).join('')}
+    ${issues}
+  </section>`
+}
+
 function cdcPage() {
   if (!appState.snapshot) {
     return `<section class="empty-state"><h2>No migration selected</h2><p>Select or create a migration to monitor automated real-time CDC replication.</p></section>`
@@ -544,6 +578,8 @@ function cdcPage() {
 
     ${renderLagSparkline(cdc.history)}
   </section>
+
+  ${managedCdcPanel()}
 
   <div class="pair">
     <section class="stack">
@@ -696,6 +732,7 @@ function cutoverPage() {
       </div>
       <div class="actions">
         <label class="checks-row" style="margin:0 4px"><input type="checkbox" id="freezeMysqlChk" ${appState.freezeSource ? 'checked' : ''}>Freeze Source DB (read_only=ON)</label>
+        ${(rd?.automated_checks || []).some(g => g.key === 'cdc_drained') ? btn('prepareCutover', 'Prepare: Drain & Verify', 'shield', 'outline') : ''}
         ${btn('execCutover', 'Execute Cutover', 'branch', 'primary')}
         ${btn('completeCutover', 'Mark Completed', 'check', 'outline')}
         ${btn('execRollback', 'Execute Rollback', 'reset', 'danger')}

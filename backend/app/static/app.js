@@ -52,6 +52,7 @@ const appState = {
   deployment: null,
   cdc: null,
   cdcReadiness: null,
+  cdcPipeline: null,
   validationStatus: null,
   validationReport: null,
   cutoverReadiness: null,
@@ -495,7 +496,12 @@ async function loadPageData(targetPage = page) {
       if (bs.status === 'fulfilled') appState.bulkStatus = bs.value
       if (met.status === 'fulfilled') appState.metrics = met.value
     } else if (targetPage === 4) {
-      appState.cdc = await api(`/api/migrations/${id}/cdc/status?history_limit=40`)
+      const [cs, cp] = await Promise.allSettled([
+        api(`/api/migrations/${id}/cdc/status?history_limit=40`),
+        api(`/api/migrations/${id}/cdc/pipeline`),
+      ])
+      if (cs.status === 'fulfilled') appState.cdc = cs.value
+      appState.cdcPipeline = cp.status === 'fulfilled' ? cp.value : null
     } else if (targetPage === 5) {
       const vs = await api(`/api/migrations/${id}/validation/status`)
       appState.validationStatus = vs
@@ -1263,6 +1269,16 @@ async function setAction(a, el = null) {
         await refreshActiveMigration(true)
         toast('CDC stop requested')
         break
+      case 'cdcStreamPause':
+      case 'cdcStreamResume': {
+        if (!id) throw new Error('Select a migration first')
+        const verb = a === 'cdcStreamPause' ? 'pause' : 'resume'
+        toast(`Asking Datastream to ${verb}…`)
+        appState.cdcPipeline = await api(`/api/migrations/${id}/cdc/stream/${verb}`, { method: 'POST' })
+        render(true)
+        toast(`Change stream ${verb === 'pause' ? 'paused' : 'resumed'}`)
+        break
+      }
       case 'cdcCheck':
         if (!id) throw new Error('Select a migration first')
         toast('Checking MySQL binlog readiness…')
@@ -1295,6 +1311,9 @@ async function setAction(a, el = null) {
       }
 
       /* ---------------- Cutover & Rollback ---------------- */
+      case 'prepareCutover':
+        modal('Drain Changes & Verify?', `<p>Waits until every source change is applied, pauses the Datastream stream and compares all rows.${appState.freezeSource ? ' MySQL is set to <code>read_only=ON</code> first.' : ''} If a step fails, replication continues.</p>${appState.freezeSource ? '' : '<label class="checks-row"><input type="checkbox" name="stopped" required>All applications have stopped writing to the source</label>'}<label class="checks-row"><input type="checkbox" name="quick">Quick check: counts and sums only, no row comparison</label>`, 'Drain & Verify', 'prepareCutover')
+        break
       case 'evalCutover':
         await loadPageData(6)
         toast('Cutover readiness re-evaluated')
@@ -1552,6 +1571,20 @@ $('#modal').addEventListener('submit', async e => {
         closeModal()
         await refreshActiveMigration(true)
         toast('Bulk checkpoints reset & load restarted')
+        return
+      case 'prepareCutover':
+        if (!id) throw new Error('Select a migration first')
+        await api(`/api/migrations/${id}/cutover/prepare`, {
+          method: 'POST',
+          body: {
+            freeze_source: appState.freezeSource,
+            writes_stopped: Boolean(e.target.elements.stopped?.checked),
+            quick: Boolean(e.target.elements.quick?.checked),
+          },
+        })
+        closeModal()
+        await loadPageData(6)
+        toast('Cutover preparation started. Progress is in the logs.')
         return
       case 'execCutover':
         if (!id) throw new Error('Select a migration first')
