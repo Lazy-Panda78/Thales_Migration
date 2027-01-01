@@ -10,6 +10,7 @@ Secrets (`password`, `credentials_json`) are never returned by public getter hel
 from __future__ import annotations
 
 import json
+import os
 import urllib.parse
 from typing import Any
 
@@ -271,6 +272,19 @@ def get_effective_target_config(
         base["credentials_info"] = None
 
     return base
+
+
+def load_google_credentials(cfg: dict[str, Any]) -> Any:
+    """Credentials for Google services other than Spanner. None means Application Default Credentials."""
+    import google.auth
+
+    scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+    path = cfg.get("credentials_path")
+    if cfg.get("credentials_info"):
+        return google.auth.load_credentials_from_dict(cfg["credentials_info"], scopes=scopes)[0]
+    if path and os.path.exists(path):
+        return google.auth.load_credentials_from_file(path, scopes=scopes)[0]
+    return None
 
 
 def parse_service_account_json(raw: str | dict[str, Any]) -> dict[str, Any]:

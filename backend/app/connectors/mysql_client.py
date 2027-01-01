@@ -223,6 +223,10 @@ class MySQLSource:
             return None
         return None
 
+    def write_probe(self, table: str, token: str) -> None:
+        """Change one row of the probe table, so its arrival on the target side proves the whole path works."""
+        self.query_tuples(f"REPLACE INTO {sb.quote(table)} (id, token) VALUES (1, %s)", (token,))
+
     def server_variables(self, names: Sequence[str]) -> dict[str, str]:
         placeholders = ", ".join(["%s"] * len(names))
         rows = self.query_tuples(f"SHOW GLOBAL VARIABLES WHERE Variable_name IN ({placeholders})", list(names))

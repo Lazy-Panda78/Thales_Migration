@@ -20,7 +20,7 @@ from app.config import get_settings
 from app.connectors.base import SourceAdapter, TargetAdapter
 from app.connectors.errors import is_transient, retry_call
 from app.db import session_scope
-from app.models import CdcDeadLetter
+from app.models import CdcDeadLetter, CdcStream
 from app.services import cdc_store
 from app.services.events import log_event
 
@@ -41,6 +41,17 @@ class DeadLetterReplayAgent:
         cfg = get_settings()
         should_stop = should_stop or (lambda: False)
         specs = build_table_specs(ddl_artifact)
+        with session_scope() as s:
+            stream, scope = s.get(CdcStream, migration_id), cdc_store.version_scope(s, migration_id)
+        repairer = None
+        if stream is not None:
+            # Managed CDC delivers changes in any order, so a repaired row needs a version like every other row.
+            from app.agents.cdc_consumer import RowRepairer, make_applier
+
+            target.ensure_version_table()
+            repairer = RowRepairer(
+                source, specs, make_applier(target, scope, specs, outage_max_seconds=0, should_stop=should_stop)
+            )
         applier = TransactionApplier(
             target,
             max_retries=cfg.cdc_max_retries,
@@ -69,7 +80,10 @@ class DeadLetterReplayAgent:
                     continue
                 table, source_pk = dl.table_name, list(dl.source_pk)
             try:
-                action = self._repair(specs, source, applier, table, source_pk)
+                if repairer is not None and stream is not None:
+                    action = self._repair_versioned(repairer, dl, stream)
+                else:
+                    action = self._repair(specs, source, applier, table, source_pk)
                 error = None
             except CdcStopRequested:
                 stopped = True
@@ -105,6 +119,20 @@ class DeadLetterReplayAgent:
             "pending": remaining,
             "stopped_by_request": stopped,
         }
+
+    @staticmethod
+    def _repair_versioned(repairer: Any, dl: CdcDeadLetter, stream: CdcStream) -> str:
+        from app.agents.cdc_consumer import ParkedKey
+
+        key = ParkedKey(
+            dl.table_name, list(dl.source_pk), dl.key_hash, dl.source_op, dl.log_file or stream.start_file,
+            dl.log_pos if dl.log_file and dl.log_pos is not None else stream.start_pos, dl.error,
+        )
+        settled, errors = repairer.repair([key])
+        if dl.key_hash in settled:
+            return "Copied the current source row, or removed it when the source no longer has it"
+        exc = errors[dl.key_hash]
+        raise _NotReplayable(f"{type(exc).__name__}: {exc}")
 
     def _repair(
         self,

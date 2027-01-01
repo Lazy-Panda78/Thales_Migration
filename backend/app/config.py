@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -84,6 +84,29 @@ class Settings(BaseSettings):
     cdc_group_commit_max_seconds: float = 1.0   # never hold a finished transaction longer than this
     cdc_checkpoint_interval_seconds: float = 1.0
     cdc_outage_max_seconds: float = 900.0       # wait this long for source/target to return before stopping
+
+    # --- managed CDC for MySQL (Datastream -> Cloud Storage -> consumer) -------------
+    datastream_project: str = ""                # default: the Spanner project
+    datastream_location: str = ""
+    datastream_source_profile: str = ""         # connection profile IDs, created by deploy/managed_cdc
+    datastream_destination_profile: str = ""
+    cdc_bucket: str = ""
+    cdc_bucket_prefix: str = "cdc"              # each migration gets its own folder below this
+    cdc_local_files_dir: str | None = None      # read change files from a folder instead (demo and tests)
+    cdc_file_rotation_seconds: int = Field(default=15, ge=15, le=60)  # range allowed by Datastream
+    cdc_file_rotation_mb: int = 50
+    cdc_list_interval_seconds: float = 5.0
+    cdc_full_list_interval_seconds: float = 600.0
+    cdc_list_lookback_seconds: float = 900.0    # quick listings start this far back
+    cdc_max_batch_files: int = 200
+    cdc_park_max_seconds: float = 900.0         # a parked key becomes a dead letter after this
+    cdc_stream_check_interval_seconds: float = 30.0
+    cdc_stream_start_timeout_seconds: float = 900.0
+    cdc_probe_table: str | None = None          # source table (id INT PRIMARY KEY, token VARCHAR(64)) for lag probes
+    cdc_probe_interval_seconds: float = 30.0
+    cdc_schema_check_interval_seconds: float = 60.0
+    cdc_row_count_interval_seconds: float = 0.0  # COUNT(*) comparison that finds TRUNCATE; 0 turns it off
+    cdc_managed_max_lag_seconds: float = 120.0  # files are closed every 15 to 60 seconds, so 5 s is out of reach
 
     # --- cutover ------------------------------------------------------------------
     cutover_auto_freeze_source: bool = False  # needs SUPER / SYSTEM_VARIABLES_ADMIN on MySQL

@@ -24,7 +24,12 @@ from app.models import (
     BulkTableProgress,
     CdcCheckpoint,
     CdcDeadLetter,
+    CdcFile,
     CdcHeartbeat,
+    CdcIssue,
+    CdcParkedKey,
+    CdcStream,
+    CdcTableBoundary,
     ConnectionConfig,
     Job,
     LogEvent,
@@ -49,6 +54,11 @@ ORDERED_MODELS = [
     CdcHeartbeat,
     CdcCheckpoint,
     CdcDeadLetter,
+    CdcStream,
+    CdcFile,
+    CdcParkedKey,
+    CdcTableBoundary,
+    CdcIssue,
     ManualCheck,
 ]
 
@@ -62,6 +72,9 @@ SERIAL_TABLES = [
     "metric_samples",
     "cdc_heartbeats",
     "cdc_dead_letters",
+    "cdc_files",
+    "cdc_parked_keys",
+    "cdc_issues",
     "manual_checks",
 ]
 

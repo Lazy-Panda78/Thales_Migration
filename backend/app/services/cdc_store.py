@@ -9,6 +9,7 @@ import hashlib
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import func, select
@@ -69,12 +70,14 @@ class BulkBoundary:
 
     recorded: bool
     binlog: dict[str, Any] | None
+    recorded_at: datetime | None = None
+    version: int = 0
 
 
 def load_bulk_boundary(session: Session, migration_id: str) -> BulkBoundary:
     art = latest_artifact(session, migration_id, BOUNDARY_KIND)
     if art is not None:
-        return BulkBoundary(True, art.content.get("binlog"))
+        return BulkBoundary(True, art.content.get("binlog"), art.created_at, art.version)
     oldest = session.scalar(
         select(Artifact)
         .where(Artifact.migration_id == migration_id, Artifact.kind == "bulk_summary")
@@ -84,6 +87,11 @@ def load_bulk_boundary(session: Session, migration_id: str) -> BulkBoundary:
     if oldest is not None:
         return BulkBoundary(True, (oldest.content or {}).get("started_binlog"))
     return BulkBoundary(False, None)
+
+
+def version_scope(session: Session, migration_id: str) -> str:
+    """Row versions are only comparable since the last full load; that load may have moved to another server."""
+    return f"{migration_id}:{load_bulk_boundary(session, migration_id).version}"
 
 
 # ------------------------------------------------------------------------------ checkpoints
