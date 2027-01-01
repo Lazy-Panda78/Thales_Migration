@@ -8,6 +8,7 @@ Run `GET /api/migrations/{id}/cutover/readiness` (or open Tab **6. Cutover & Rol
 2. **Bulk Migration Complete**: All tables finished with 0 failed checkpoints (or pre-loaded data verified).
 3. **Multi-Level Validation Passed & Fresh**: Row counts, `SUM`/`MIN`/`MAX`/`COUNT` aggregates, chunked SHA-256 hashes, samples, and FK orphan checks all pass with 0 discrepancies within `VALIDATION_MAX_AGE_MINUTES`.
 4. **CDC Caught Up** *(enforced when `CDC_REQUIRED_FOR_CUTOVER=true`)*: Heartbeat fresh, `lag_seconds <= CDC_MAX_LAG_SECONDS`, `dlq_count == 0`.
+   With managed CDC this gate is replaced by **Cutover Preparation** (always required): `POST /cutover/prepare` has applied every change, paused the stream and compared all rows, and nothing changed since. See [MANAGED_CDC.md](MANAGED_CDC.md).
 5. **No Active Jobs**: No conflicting bulk or validation jobs queued/running.
 
 ### Operator Manual Gates (`PATCH /api/migrations/{id}/cutover/checklist/{key}`)
@@ -18,7 +19,7 @@ Run `GET /api/migrations/{id}/cutover/readiness` (or open Tab **6. Cutover & Rol
 
 ## 2. Cutover Execution Sequence
 1. Freeze/restrict writes to MySQL (either check **Freeze MySQL (`read_only=ON`)** or stop application writers).
-2. Wait for the CDC team's consumer to drain to lag `0s` and note the final binlog file/position.
+2. Managed CDC: call `POST /api/migrations/{id}/cutover/prepare` with `{"freeze_source": true}` or `{"writes_stopped": true}` and wait for the job. If it fails, replication continues and the reason is in the job and in `GET /cdc/pipeline`. Other sources: wait until CDC has drained to lag `0s` and note the final position.
 3. Call `POST /api/migrations/{id}/cutover/approve`. The Cutover Agent:
    - Captures final MySQL binlog position & CDC status.
    - Runs a final frozen-boundary validation (counts + aggregates + FK orphans).

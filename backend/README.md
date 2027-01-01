@@ -67,6 +67,17 @@ If your GCP organization enforces `iam.disableServiceAccountKeyCreation`:
   ```
   Saves git-ignored `authorized_user` credentials to `backend/secrets/gcp-adc.json`, which works natively inside both the Dashboard and Docker (`/secrets/gcp-adc.json`).
 
+## Managed CDC for MySQL (Datastream)
+
+Datastream reads the binlog and writes Avro files to Cloud Storage; the worker applies them with a version check per row,
+so repeated and reordered files are harmless. Design, set-up, operation and limits: [docs/MANAGED_CDC.md](docs/MANAGED_CDC.md).
+Infrastructure: `deploy/managed_cdc` (Terraform).
+
+- `GET /api/migrations/{id}/cdc/pipeline`: stream state, files, parked keys, open issues
+- `POST /api/migrations/{id}/cdc/stream/pause` and `/resume`
+- `GET /api/migrations/{id}/cdc/issues`, `POST /cdc/issues/{issue_id}/resolve`
+- `POST /api/migrations/{id}/cutover/prepare`: apply everything, pause the stream and compare all rows before the cutover
+
 ## Running Real-Time CDC (Integrated & Standalone CLI)
 
 ### Option A: Directly from the Dashboard / API
