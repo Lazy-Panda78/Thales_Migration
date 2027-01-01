@@ -605,7 +605,8 @@ class BulkMigrationAgent:
         error: BaseException | None = None
         if n_threads == 1:
             try:
-                run_partition(cp_ids[0])
+                for cid in cp_ids:
+                    run_partition(cid)
             except BaseException as exc:  # noqa: BLE001
                 error = exc
         else:

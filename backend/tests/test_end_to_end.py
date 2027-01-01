@@ -290,3 +290,15 @@ def test_parallel_partitioned_hash_validation_catches_all_discrepancies(env):
     assert ("extra_in_target", ("999",)) in found
     assert ("missing_in_target", ("225",)) in found
     assert h_gaps["source_checksum"] != h_gaps["target_checksum"]
+
+
+def test_one_worker_copies_every_partition(env):
+    """A single worker used to copy only the first partition and then report the table as completed."""
+    client, target = env["client"], env["target"]
+    mid = client.post("/api/migrations", json={"name": "one-worker"}).json()["id"]
+    for path, body in (("discover-schema", {"sync": True}), ("generate-ddl", {"sync": True}), ("ddl/approve", {}),
+                       ("deploy-schema", {"sync": True})):
+        assert client.post(f"/api/migrations/{mid}/{path}", json=body).status_code == 200
+    r = client.post(f"/api/migrations/{mid}/bulk/start", json={"sync": True, "workers": 1, "partitions_per_table": 4})
+    assert r.status_code == 200
+    assert target.count("orders") == 60 and target.count("customers") == 25
